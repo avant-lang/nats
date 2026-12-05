@@ -1,0 +1,11 @@
+[package]
+name = "nats"
+version = "0.1.0"
+
+[c]
+sources = ["c/avant_nats_shim.c"]
+pkg = ["libnats"]
+
+[coverage]
+include = ["."]
+exclude = ["tests"]

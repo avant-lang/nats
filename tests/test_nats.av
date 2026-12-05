@@ -1,0 +1,289 @@
+import nats
+import std.net
+import std.sync
+import std.testing
+
+fn is_ok(r: Void | nats.NatsError): Bool {
+  switch r {
+    case nats.NatsError { false }
+    else { true }
+  }
+}
+
+fn err_msg(r: Void | nats.NatsError): String {
+  switch r {
+    case e: nats.NatsError { e.message() }
+    else { "" }
+  }
+}
+
+fn read_line(conn: net.TcpConn, buf: Buf, pos: Array(Int)): String? {
+  while true {
+    i = pos[0]
+    while i + 1 < buf.size {
+      if buf[i] == 13 && buf[i + 1] == 10 {
+        line = buf.slice(pos[0], i).to_s()
+        pos[0] = i + 2
+        return line
+      }
+      i += 1
+    }
+    if n = conn.read_into(buf, 4096) {
+      if n == 0 {
+        return nil
+      }
+    } else _ {
+      return nil
+    }
+  }
+  nil
+}
+
+fn read_payload(conn: net.TcpConn, buf: Buf, pos: Array(Int), need: Int): String? {
+  while buf.size - pos[0] < need + 2 {
+    if n = conn.read_into(buf, 4096) {
+      if n == 0 {
+        return nil
+      }
+    } else _ {
+      return nil
+    }
+  }
+  s = buf.slice(pos[0], pos[0] + need).to_s()
+  pos[0] = pos[0] + need + 2
+  s
+}
+
+fn match_subject(pattern: String, subj: String): Bool {
+  if pattern == subj {
+    return true
+  }
+  if pattern.ends_with(".*") {
+    prefix = pattern.slice(0, pattern.size - 1)
+    return subj.starts_with(prefix)
+  }
+  false
+}
+
+fn serve_nats(conn: net.TcpConn) {
+  defer conn.close()
+  _ = conn.write("INFO {\"server_id\":\"AVANT\",\"version\":\"2.10.0\",\"proto\":1,\"max_payload\":1048576}\r\n")
+  buf = Buf.new()
+  pos = [0]
+  // sid -> subject pattern
+  subs = Hash(String, String).new()
+
+  while true {
+    if line = read_line(conn, buf, pos) {
+      if line.starts_with("CONNECT") {
+        // accepted
+      } else if line == "PING" {
+        _ = conn.write("PONG\r\n")
+      } else if line.starts_with("SUB ") {
+        parts = line.split(" ")
+        if parts.size == 3 {
+          subs[parts[2]] = parts[1]
+        } else if parts.size == 4 {
+          subs[parts[3]] = parts[1]
+        }
+      } else if line.starts_with("UNSUB ") {
+        parts = line.split(" ")
+        if parts.size >= 2 {
+          subs.delete(parts[1])
+        }
+      } else if line.starts_with("PUB ") {
+        parts = line.split(" ")
+        subj = parts[1]
+        reply = ""
+        n = 0
+        if parts.size == 3 {
+          n = parts[2].to_i() ?? 0
+        } else if parts.size == 4 {
+          reply = parts[2]
+          n = parts[3].to_i() ?? 0
+        }
+        if payload = read_payload(conn, buf, pos, n) {
+          // Auto-echo requests sent to "rpc.echo"
+          if subj == "rpc.echo" && reply.size > 0 {
+            ans = "echo:" + payload
+            for sid in subs.keys() {
+              if match_subject(subs.get(sid) ?? "", reply) {
+                _ = conn.write("MSG ${reply} ${sid} ${ans.size}\r\n${ans}\r\n")
+              }
+            }
+          } else {
+            for sid in subs.keys() {
+              if match_subject(subs.get(sid) ?? "", subj) {
+                if reply.size > 0 {
+                  _ = conn.write("MSG ${subj} ${sid} ${reply} ${payload.size}\r\n${payload}\r\n")
+                } else {
+                  _ = conn.write("MSG ${subj} ${sid} ${payload.size}\r\n${payload}\r\n")
+                }
+              }
+            }
+          }
+        } else {
+          break
+        }
+      }
+    } else {
+      break
+    }
+  }
+}
+
+fn main {
+  t = testing.Test.new()
+  port_ch = sync.Channel(Int).new(1)
+  server = spawn {
+    if listener = net.TcpListener.listen("127.0.0.1", 0) {
+      port_ch.send(listener.port())
+      if conn = listener.accept() {
+        serve_nats(conn)
+      }
+      listener.close()
+    } else _ {
+      port_ch.send(0)
+    }
+    0
+  }
+  port = port_ch.recv() ?? 0
+
+  if port > 0 {
+    url = "nats://127.0.0.1:${port}"
+    t.test("publish, subscribe, queue_subscribe, publish_request, request, unsubscribe, errors", () {
+      if c = nats.connect(url, 2000) {
+        t.check(!c.is_closed(), "client open")
+        t.check(is_ok(c.flush(2000)), "flush ok")
+
+        // Basic subscribe + publish (non-empty and empty payload)
+        if sub = c.subscribe("events.user") {
+          t.check(!sub.is_closed(), "sub open")
+          t.check(is_ok(c.publish("events.user", "hello")), "publish ok")
+          t.check(is_ok(c.publish("events.user", "")), "publish empty ok")
+          t.check(is_ok(c.flush(0)), "flush default ok")
+
+          if m1 = sub.next_msg(2000) {
+            t.check(m1.subject == "events.user" && m1.data == "hello" && m1.reply == "", "msg1 ok")
+          } else e {
+            t.check(false, e.message())
+          }
+          if m2 = sub.next_msg(2000) {
+            t.check(m2.subject == "events.user" && m2.data == "", "msg2 empty ok")
+          } else e {
+            t.check(false, e.message())
+          }
+
+          // Timeout on next_msg
+          if _ = sub.next_msg(50) {
+            t.check(false, "expected timeout")
+          } else e {
+            t.check(e.message().size > 0 && "${e}".size > 0, "next_msg timeout error")
+          }
+
+          // publish_request with reply subject
+          t.check(is_ok(c.publish_request("events.user", "reply.1", "ping")), "publish_request ok")
+          t.check(is_ok(c.flush(2000)), "flush after pubreq")
+          if m3 = sub.next_msg(2000) {
+            t.check(m3.reply == "reply.1" && m3.data == "ping", "publish_request msg ok")
+          } else e {
+            t.check(false, e.message())
+          }
+
+          // Unsubscribe + double-unsubscribe error + closed sub errors
+          t.check(is_ok(sub.unsubscribe()), "unsubscribe ok")
+          t.check(err_msg(sub.unsubscribe()).size > 0, "second unsubscribe errors")
+          sub.close()
+          sub.close()
+          t.check(sub.is_closed(), "sub closed")
+          if _ = sub.next_msg(100) {
+            t.check(false, "next_msg on closed sub")
+          } else e {
+            t.check(e.message() == "subscription closed", "closed sub next_msg")
+          }
+          t.check(err_msg(sub.unsubscribe()) == "subscription closed", "closed sub unsub")
+        } else e {
+          t.check(false, e.message())
+        }
+
+        // Queue subscribe
+        if qsub = c.queue_subscribe("jobs.work", "workers") {
+          defer qsub.close()
+          t.check(is_ok(c.publish("jobs.work", "job-42")), "publish queue")
+          t.check(is_ok(c.flush(2000)), "flush queue")
+          if qm = qsub.next_msg(2000) {
+            t.check(qm.data == "job-42", "queue msg ok")
+          } else e {
+            t.check(false, e.message())
+          }
+        } else e {
+          t.check(false, e.message())
+        }
+
+        // Request/reply (success + timeout error)
+        if rep = c.request("rpc.echo", "world", 2000) {
+          t.check(rep.data == "echo:world", "request reply ok")
+        } else e {
+          t.check(false, e.message())
+        }
+        if _ = c.request("rpc.nobody", "x", 50) {
+          t.check(false, "request timeout expected")
+        } else e {
+          t.check(e.message().size > 0, "request timeout error")
+        }
+
+        // Invalid subject errors while connected
+        t.check(err_msg(c.publish("", "x")).size > 0, "invalid publish subject")
+        t.check(err_msg(c.publish_request("", "r", "x")).size > 0, "invalid publish_request subject")
+        if _ = c.subscribe("") {
+          t.check(false, "invalid subscribe subject")
+        } else e {
+          t.check(e.message().size > 0, "invalid subscribe error")
+        }
+        if _ = c.queue_subscribe("", "q") {
+          t.check(false, "invalid queue_subscribe subject")
+        } else e {
+          t.check(e.message().size > 0, "invalid queue_subscribe error")
+        }
+        t.check(err_msg(c.flush(-1)).size > 0, "invalid flush timeout")
+
+        // Close client & verify all closed-handle paths
+        c.close()
+        c.close()
+        t.check(c.is_closed(), "client closed")
+        t.check(err_msg(c.publish("a", "b")) == "connection closed", "closed publish")
+        t.check(err_msg(c.publish_request("a", "r", "b")) == "connection closed", "closed pubreq")
+        if _ = c.request("a", "b", 100) {
+          t.check(false, "closed request")
+        } else e {
+          t.check(e.message() == "connection closed", "closed request msg")
+        }
+        if _ = c.subscribe("a") {
+          t.check(false, "closed subscribe")
+        } else e {
+          t.check(e.message() == "connection closed", "closed subscribe msg")
+        }
+        if _ = c.queue_subscribe("a", "q") {
+          t.check(false, "closed queue_subscribe")
+        } else e {
+          t.check(e.message() == "connection closed", "closed queue_subscribe msg")
+        }
+        t.check(err_msg(c.flush(100)) == "connection closed", "closed flush")
+      } else e {
+        t.check(false, e.message())
+      }
+
+      // Connect failure
+      if _ = nats.connect("nats://127.0.0.1:1", 200) {
+        t.check(false, "connect refused expected")
+      } else e {
+        t.check(e.message().size > 0, "connect error msg")
+      }
+      nil
+    })
+  } else {
+    t.check(false, "server failed to bind")
+  }
+  _ = server.join()
+  t.finish()
+}
