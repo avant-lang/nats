@@ -40,11 +40,7 @@ fn decode_msg(m: Ptr(Void)): Message {
   subj = String.from_c(NatsC.avant_nats_msg_subject(m))
   rep = String.from_c(NatsC.avant_nats_msg_reply(m))
   n = NatsC.avant_nats_msg_len(m)
-  body = if n > 0 {
-    String.from_c(NatsC.avant_nats_msg_data(m), n)
-  } else {
-    ""
-  }
+  body = String.from_c(NatsC.avant_nats_msg_data(m), n)
   Message { subject: subj, reply: rep, data: body }
 }
 
@@ -55,31 +51,23 @@ pub class Subscription {
   }
 
   pub fn is_closed: Bool {
-    if _ = self.sub {
-      return false
-    }
-    true
+    self.sub.is_nil()
   }
 
   pub fn next_msg(timeout_ms: Int = 5000): Message | NatsError {
-    if s = self.sub {
-      if m = NatsC.avant_nats_next_msg(s, timeout_ms) {
-        defer NatsC.avant_nats_msg_destroy(m)
-        return decode_msg(m)
-      }
-      return NatsError { msg: String.from_c(NatsC.avant_nats_last_err()) }
+    s = self.sub ?? return NatsError { msg: "subscription closed" }
+    if m = NatsC.avant_nats_next_msg(s, timeout_ms) {
+      defer NatsC.avant_nats_msg_destroy(m)
+      return decode_msg(m)
     }
-    NatsError { msg: "subscription closed" }
+    NatsError { msg: String.from_c(NatsC.avant_nats_last_err()) }
   }
 
   pub fn unsubscribe: Void | NatsError {
-    if s = self.sub {
-      if NatsC.avant_nats_unsubscribe(s).to_i() != 0 {
-        return NatsError { msg: String.from_c(NatsC.avant_nats_last_err()) }
-      }
-      return
+    s = self.sub ?? return NatsError { msg: "subscription closed" }
+    if NatsC.avant_nats_unsubscribe(s) != 0 {
+      return NatsError { msg: String.from_c(NatsC.avant_nats_last_err()) }
     }
-    return NatsError { msg: "subscription closed" }
   }
 
   pub fn close {
@@ -104,10 +92,7 @@ pub class Client {
   }
 
   pub fn is_closed: Bool {
-    if _ = self.nc {
-      return false
-    }
-    true
+    self.nc.is_nil()
   }
 
   pub fn close {
@@ -118,64 +103,49 @@ pub class Client {
   }
 
   pub fn publish(subject: String, payload: String): Void | NatsError {
-    if c = self.nc {
-      if NatsC.avant_nats_publish(c, subject, payload, payload.size).to_i() != 0 {
-        return NatsError { msg: String.from_c(NatsC.avant_nats_last_err()) }
-      }
-      return
+    c = self.nc ?? return NatsError { msg: "connection closed" }
+    if NatsC.avant_nats_publish(c, subject, payload, payload.size) != 0 {
+      return NatsError { msg: String.from_c(NatsC.avant_nats_last_err()) }
     }
-    return NatsError { msg: "connection closed" }
   }
 
   pub fn publish_request(subject: String, reply: String, payload: String): Void | NatsError {
-    if c = self.nc {
-      if NatsC.avant_nats_publish_request(c, subject, reply, payload, payload.size).to_i() != 0 {
-        return NatsError { msg: String.from_c(NatsC.avant_nats_last_err()) }
-      }
-      return
+    c = self.nc ?? return NatsError { msg: "connection closed" }
+    if NatsC.avant_nats_publish_request(c, subject, reply, payload, payload.size) != 0 {
+      return NatsError { msg: String.from_c(NatsC.avant_nats_last_err()) }
     }
-    return NatsError { msg: "connection closed" }
   }
 
   pub fn request(subject: String, payload: String, timeout_ms: Int = 5000): Message | NatsError {
-    if c = self.nc {
-      if m = NatsC.avant_nats_request(c, subject, payload, payload.size, timeout_ms) {
-        defer NatsC.avant_nats_msg_destroy(m)
-        return decode_msg(m)
-      }
-      return NatsError { msg: String.from_c(NatsC.avant_nats_last_err()) }
+    c = self.nc ?? return NatsError { msg: "connection closed" }
+    if m = NatsC.avant_nats_request(c, subject, payload, payload.size, timeout_ms) {
+      defer NatsC.avant_nats_msg_destroy(m)
+      return decode_msg(m)
     }
-    NatsError { msg: "connection closed" }
+    NatsError { msg: String.from_c(NatsC.avant_nats_last_err()) }
   }
 
   pub fn subscribe(subject: String): Subscription | NatsError {
-    if c = self.nc {
-      if s = NatsC.avant_nats_subscribe(c, subject) {
-        return Subscription.new(s)
-      }
-      return NatsError { msg: String.from_c(NatsC.avant_nats_last_err()) }
+    c = self.nc ?? return NatsError { msg: "connection closed" }
+    if s = NatsC.avant_nats_subscribe(c, subject) {
+      return Subscription.new(s)
     }
-    NatsError { msg: "connection closed" }
+    NatsError { msg: String.from_c(NatsC.avant_nats_last_err()) }
   }
 
   pub fn queue_subscribe(subject: String, queue: String): Subscription | NatsError {
-    if c = self.nc {
-      if s = NatsC.avant_nats_queue_subscribe(c, subject, queue) {
-        return Subscription.new(s)
-      }
-      return NatsError { msg: String.from_c(NatsC.avant_nats_last_err()) }
+    c = self.nc ?? return NatsError { msg: "connection closed" }
+    if s = NatsC.avant_nats_queue_subscribe(c, subject, queue) {
+      return Subscription.new(s)
     }
-    NatsError { msg: "connection closed" }
+    NatsError { msg: String.from_c(NatsC.avant_nats_last_err()) }
   }
 
   pub fn flush(timeout_ms: Int = 5000): Void | NatsError {
-    if c = self.nc {
-      if NatsC.avant_nats_flush(c, timeout_ms).to_i() != 0 {
-        return NatsError { msg: String.from_c(NatsC.avant_nats_last_err()) }
-      }
-      return
+    c = self.nc ?? return NatsError { msg: "connection closed" }
+    if NatsC.avant_nats_flush(c, timeout_ms) != 0 {
+      return NatsError { msg: String.from_c(NatsC.avant_nats_last_err()) }
     }
-    return NatsError { msg: "connection closed" }
   }
 }
 
