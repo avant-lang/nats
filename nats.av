@@ -13,12 +13,13 @@ lib NatsC {
   fun blocking avant_nats_request(nc: Ptr(Void), subject: String, data: String, len: Int, timeout_ms: Int): Ptr(Void)?
   fun blocking avant_nats_subscribe(nc: Ptr(Void), subject: String): Ptr(Void)?
   fun blocking avant_nats_queue_subscribe(nc: Ptr(Void), subject: String, queue: String): Ptr(Void)?
+  fun avant_nats_next_msg_nowait(sub: Ptr(Void)): Ptr(Void)?
   fun blocking avant_nats_next_msg(sub: Ptr(Void), timeout_ms: Int): Ptr(Void)?
   fun blocking avant_nats_unsubscribe(sub: Ptr(Void)): Int32
   fun avant_nats_sub_destroy(sub: Ptr(Void))
   fun blocking avant_nats_flush(nc: Ptr(Void), timeout_ms: Int): Int32
   fun avant_nats_msg_subject(m: Ptr(Void)): Ptr(UInt8)
-  fun avant_nats_msg_reply(m: Ptr(Void)): Ptr(UInt8)
+  fun avant_nats_msg_reply(m: Ptr(Void)): Ptr(UInt8)?
   fun avant_nats_msg_data(m: Ptr(Void)): Ptr(UInt8)
   fun avant_nats_msg_len(m: Ptr(Void)): Int
   fun avant_nats_msg_destroy(m: Ptr(Void))
@@ -40,9 +41,17 @@ pub struct Message {
 
 fn decode_msg(m: Ptr(Void)): Message {
   subj = String.from_c(NatsC.avant_nats_msg_subject(m))
-  rep = String.from_c(NatsC.avant_nats_msg_reply(m))
+  rep = if rp = NatsC.avant_nats_msg_reply(m) {
+    String.from_c(rp)
+  } else {
+    ""
+  }
   n = NatsC.avant_nats_msg_len(m)
-  body = String.from_c(NatsC.avant_nats_msg_data(m), n)
+  body = if n > 0 {
+    String.from_c(NatsC.avant_nats_msg_data(m), n)
+  } else {
+    ""
+  }
   Message { subject: subj, reply: rep, data: body }
 }
 
@@ -64,6 +73,10 @@ pub class Subscription {
 
   pub fn next_msg(timeout_ms: Int = 5000): Message | NatsError {
     s = self.sub ?? return NatsError { msg: "subscription closed" }
+    if m = NatsC.avant_nats_next_msg_nowait(s) {
+      defer NatsC.avant_nats_msg_destroy(m)
+      return decode_msg(m)
+    }
     if m = NatsC.avant_nats_next_msg(s, timeout_ms) {
       defer NatsC.avant_nats_msg_destroy(m)
       return decode_msg(m)

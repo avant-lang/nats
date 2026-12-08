@@ -99,6 +99,14 @@ void *avant_nats_queue_subscribe(void *nc, const char *subject, const char *queu
     return sub;
 }
 
+void *avant_nats_next_msg_nowait(void *sub) {
+    natsMsg *msg = NULL;
+    if (natsSubscription_NextMsg(&msg, (natsSubscription *)sub, 0) != NATS_OK) {
+        return NULL;
+    }
+    return msg;
+}
+
 void *avant_nats_next_msg(void *sub, int64_t timeout_ms) {
     natsMsg *msg = NULL;
     natsStatus s = natsSubscription_NextMsg(&msg, (natsSubscription *)sub, timeout_ms);
@@ -144,7 +152,7 @@ const char *avant_nats_msg_subject(void *m) {
 
 const char *avant_nats_msg_reply(void *m) {
     const char *s = m ? natsMsg_GetReply((const natsMsg *)m) : NULL;
-    return s ? s : "";
+    return (s && s[0]) ? s : NULL;
 }
 
 const uint8_t *avant_nats_msg_data(void *m) {
