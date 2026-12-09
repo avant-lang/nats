@@ -51,8 +51,17 @@ void avant_nats_close(void *nc) {
     }
 }
 
+static int nats_token_ok(const char *s, int allow_wildcards) {
+    if (!s || !s[0]) return 0;
+    for (const unsigned char *p = (const unsigned char *)s; *p; p++) {
+        if (*p <= 0x20 || *p == 0x7f) return 0;
+        if (!allow_wildcards && (*p == '*' || *p == '>')) return 0;
+    }
+    return 1;
+}
+
 int32_t avant_nats_publish(void *nc, const char *subject, const char *data, int64_t len) {
-    if (len < 0 || len > 2147483647LL) {
+    if (!nc || !nats_token_ok(subject, 0) || len < 0 || len > 2147483647LL) {
         set_err(NATS_INVALID_ARG);
         return (int32_t)NATS_INVALID_ARG;
     }
@@ -65,7 +74,7 @@ int32_t avant_nats_publish(void *nc, const char *subject, const char *data, int6
 }
 
 int32_t avant_nats_publish_request(void *nc, const char *subject, const char *reply, const char *data, int64_t len) {
-    if (len < 0 || len > 2147483647LL) {
+    if (!nc || !nats_token_ok(subject, 0) || (reply && reply[0] && !nats_token_ok(reply, 0)) || len < 0 || len > 2147483647LL) {
         set_err(NATS_INVALID_ARG);
         return (int32_t)NATS_INVALID_ARG;
     }
@@ -78,7 +87,7 @@ int32_t avant_nats_publish_request(void *nc, const char *subject, const char *re
 }
 
 void *avant_nats_request(void *nc, const char *subject, const char *data, int64_t len, int64_t timeout_ms) {
-    if (len < 0 || len > 2147483647LL) {
+    if (!nc || !nats_token_ok(subject, 0) || len < 0 || len > 2147483647LL || timeout_ms < 0) {
         set_err(NATS_INVALID_ARG);
         return NULL;
     }
@@ -92,6 +101,10 @@ void *avant_nats_request(void *nc, const char *subject, const char *data, int64_
 }
 
 void *avant_nats_subscribe(void *nc, const char *subject) {
+    if (!nc || !nats_token_ok(subject, 1)) {
+        set_err(NATS_INVALID_ARG);
+        return NULL;
+    }
     natsSubscription *sub = NULL;
     natsStatus s = natsConnection_SubscribeSync(&sub, (natsConnection *)nc, subject);
     if (s != NATS_OK) {
@@ -102,6 +115,10 @@ void *avant_nats_subscribe(void *nc, const char *subject) {
 }
 
 void *avant_nats_queue_subscribe(void *nc, const char *subject, const char *queue) {
+    if (!nc || !nats_token_ok(subject, 1) || !nats_token_ok(queue, 0)) {
+        set_err(NATS_INVALID_ARG);
+        return NULL;
+    }
     natsSubscription *sub = NULL;
     natsStatus s = natsConnection_QueueSubscribeSync(&sub, (natsConnection *)nc, subject, queue);
     if (s != NATS_OK) {
@@ -112,6 +129,7 @@ void *avant_nats_queue_subscribe(void *nc, const char *subject, const char *queu
 }
 
 void *avant_nats_next_msg_nowait(void *sub) {
+    if (!sub) return NULL;
     natsMsg *msg = NULL;
     if (natsSubscription_NextMsg(&msg, (natsSubscription *)sub, 0) != NATS_OK) {
         return NULL;
@@ -120,6 +138,10 @@ void *avant_nats_next_msg_nowait(void *sub) {
 }
 
 void *avant_nats_next_msg(void *sub, int64_t timeout_ms) {
+    if (!sub || timeout_ms < 0) {
+        set_err(NATS_INVALID_ARG);
+        return NULL;
+    }
     natsMsg *msg = NULL;
     natsStatus s = natsSubscription_NextMsg(&msg, (natsSubscription *)sub, timeout_ms);
     if (s != NATS_OK) {

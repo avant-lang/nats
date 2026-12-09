@@ -69,7 +69,7 @@ pub class Subscription {
   }
 
   pub fn is_closed: Bool {
-    self.sub.is_nil()
+    self.sub.is_nil() || self.client.is_closed()
   }
 
   pub fn next_msg(timeout_ms: Int = 5000): Message | NatsError {
