@@ -1,5 +1,7 @@
 #include <nats/nats.h>
+#include <pthread.h>
 #include <stdint.h>
+#include <stdlib.h>
 #include <string.h>
 
 static _Thread_local char g_last_err[256];
@@ -18,6 +20,82 @@ static void set_err(natsStatus s) {
 
 const char *avant_nats_last_err(void) {
     return g_last_err;
+}
+
+typedef struct {
+    pthread_mutex_t mu;
+    natsConnection *nc;
+    int refcount;
+    int closed;
+} AvantNatsConn;
+
+typedef struct {
+    pthread_mutex_t mu;
+    natsSubscription *sub;
+    AvantNatsConn *conn;
+    int refcount;
+    int closed;
+} AvantNatsSub;
+
+static natsConnection *conn_acquire(AvantNatsConn *h) {
+    if (!h) return NULL;
+    pthread_mutex_lock(&h->mu);
+    if (h->closed || !h->nc) {
+        pthread_mutex_unlock(&h->mu);
+        return NULL;
+    }
+    h->refcount += 1;
+    natsConnection *nc = h->nc;
+    pthread_mutex_unlock(&h->mu);
+    return nc;
+}
+
+static void conn_release(AvantNatsConn *h) {
+    if (!h) return;
+    pthread_mutex_lock(&h->mu);
+    h->refcount -= 1;
+    int destroy = (h->refcount == 0);
+    natsConnection *nc = destroy ? h->nc : NULL;
+    if (destroy) h->nc = NULL;
+    pthread_mutex_unlock(&h->mu);
+    if (destroy) {
+        if (nc) natsConnection_Destroy(nc);
+        pthread_mutex_destroy(&h->mu);
+        free(h);
+    }
+}
+
+static natsSubscription *sub_acquire(AvantNatsSub *h) {
+    if (!h) return NULL;
+    pthread_mutex_lock(&h->mu);
+    if (h->closed || !h->sub) {
+        pthread_mutex_unlock(&h->mu);
+        return NULL;
+    }
+    h->refcount += 1;
+    natsSubscription *sub = h->sub;
+    pthread_mutex_unlock(&h->mu);
+    return sub;
+}
+
+static void sub_release(AvantNatsSub *h) {
+    if (!h) return;
+    pthread_mutex_lock(&h->mu);
+    h->refcount -= 1;
+    int destroy = (h->refcount == 0);
+    natsSubscription *sub = destroy ? h->sub : NULL;
+    AvantNatsConn *conn = destroy ? h->conn : NULL;
+    if (destroy) {
+        h->sub = NULL;
+        h->conn = NULL;
+    }
+    pthread_mutex_unlock(&h->mu);
+    if (destroy) {
+        if (sub) natsSubscription_Destroy(sub);
+        if (conn) conn_release(conn);
+        pthread_mutex_destroy(&h->mu);
+        free(h);
+    }
 }
 
 void *avant_nats_connect(const char *url, int64_t timeout_ms) {
@@ -40,15 +118,36 @@ void *avant_nats_connect(const char *url, int64_t timeout_ms) {
         set_err(s);
         return NULL;
     }
+    AvantNatsConn *h = (AvantNatsConn *)calloc(1, sizeof(AvantNatsConn));
+    if (!h) {
+        natsConnection_Close(nc);
+        natsConnection_Destroy(nc);
+        set_err(NATS_NO_MEMORY);
+        return NULL;
+    }
+    pthread_mutex_init(&h->mu, NULL);
+    h->nc = nc;
+    h->refcount = 1;
+    h->closed = 0;
     g_last_err[0] = '\0';
-    return nc;
+    return h;
 }
 
-void avant_nats_close(void *nc) {
-    if (nc) {
-        natsConnection_Close((natsConnection *)nc);
-        natsConnection_Destroy((natsConnection *)nc);
+void avant_nats_close(void *handle) {
+    AvantNatsConn *h = (AvantNatsConn *)handle;
+    if (!h) return;
+    pthread_mutex_lock(&h->mu);
+    if (h->closed) {
+        pthread_mutex_unlock(&h->mu);
+        return;
     }
+    h->closed = 1;
+    natsConnection *nc = h->nc;
+    pthread_mutex_unlock(&h->mu);
+    if (nc) {
+        natsConnection_Close(nc);
+    }
+    conn_release(h);
 }
 
 static int nats_token_ok(const char *s, int allow_wildcards) {
@@ -60,12 +159,19 @@ static int nats_token_ok(const char *s, int allow_wildcards) {
     return 1;
 }
 
-int32_t avant_nats_publish(void *nc, const char *subject, const char *data, int64_t len) {
-    if (!nc || !nats_token_ok(subject, 0) || len < 0 || len > 2147483647LL) {
+int32_t avant_nats_publish(void *handle, const char *subject, const char *data, int64_t len) {
+    if (!handle || !nats_token_ok(subject, 0) || len < 0 || len > 2147483647LL) {
         set_err(NATS_INVALID_ARG);
         return (int32_t)NATS_INVALID_ARG;
     }
-    natsStatus s = natsConnection_Publish((natsConnection *)nc, subject, data, (int)len);
+    AvantNatsConn *h = (AvantNatsConn *)handle;
+    natsConnection *nc = conn_acquire(h);
+    if (!nc) {
+        set_err(NATS_CONNECTION_CLOSED);
+        return (int32_t)NATS_CONNECTION_CLOSED;
+    }
+    natsStatus s = natsConnection_Publish(nc, subject, data, (int)len);
+    conn_release(h);
     if (s != NATS_OK) {
         set_err(s);
         return (int32_t)s;
@@ -73,12 +179,19 @@ int32_t avant_nats_publish(void *nc, const char *subject, const char *data, int6
     return 0;
 }
 
-int32_t avant_nats_publish_request(void *nc, const char *subject, const char *reply, const char *data, int64_t len) {
-    if (!nc || !nats_token_ok(subject, 0) || (reply && reply[0] && !nats_token_ok(reply, 0)) || len < 0 || len > 2147483647LL) {
+int32_t avant_nats_publish_request(void *handle, const char *subject, const char *reply, const char *data, int64_t len) {
+    if (!handle || !nats_token_ok(subject, 0) || (reply && reply[0] && !nats_token_ok(reply, 0)) || len < 0 || len > 2147483647LL) {
         set_err(NATS_INVALID_ARG);
         return (int32_t)NATS_INVALID_ARG;
     }
-    natsStatus s = natsConnection_PublishRequest((natsConnection *)nc, subject, reply, data, (int)len);
+    AvantNatsConn *h = (AvantNatsConn *)handle;
+    natsConnection *nc = conn_acquire(h);
+    if (!nc) {
+        set_err(NATS_CONNECTION_CLOSED);
+        return (int32_t)NATS_CONNECTION_CLOSED;
+    }
+    natsStatus s = natsConnection_PublishRequest(nc, subject, reply, data, (int)len);
+    conn_release(h);
     if (s != NATS_OK) {
         set_err(s);
         return (int32_t)s;
@@ -86,13 +199,20 @@ int32_t avant_nats_publish_request(void *nc, const char *subject, const char *re
     return 0;
 }
 
-void *avant_nats_request(void *nc, const char *subject, const char *data, int64_t len, int64_t timeout_ms) {
-    if (!nc || !nats_token_ok(subject, 0) || len < 0 || len > 2147483647LL || timeout_ms < 0) {
+void *avant_nats_request(void *handle, const char *subject, const char *data, int64_t len, int64_t timeout_ms) {
+    if (!handle || !nats_token_ok(subject, 0) || len < 0 || len > 2147483647LL || timeout_ms < 0) {
         set_err(NATS_INVALID_ARG);
         return NULL;
     }
+    AvantNatsConn *h = (AvantNatsConn *)handle;
+    natsConnection *nc = conn_acquire(h);
+    if (!nc) {
+        set_err(NATS_CONNECTION_CLOSED);
+        return NULL;
+    }
     natsMsg *reply = NULL;
-    natsStatus s = natsConnection_Request(&reply, (natsConnection *)nc, subject, data, (int)len, timeout_ms);
+    natsStatus s = natsConnection_Request(&reply, nc, subject, data, (int)len, timeout_ms);
+    conn_release(h);
     if (s != NATS_OK) {
         set_err(s);
         return NULL;
@@ -100,50 +220,99 @@ void *avant_nats_request(void *nc, const char *subject, const char *data, int64_
     return reply;
 }
 
-void *avant_nats_subscribe(void *nc, const char *subject) {
-    if (!nc || !nats_token_ok(subject, 1)) {
+void *avant_nats_subscribe(void *handle, const char *subject) {
+    if (!handle || !nats_token_ok(subject, 1)) {
         set_err(NATS_INVALID_ARG);
         return NULL;
     }
+    AvantNatsConn *h = (AvantNatsConn *)handle;
+    natsConnection *nc = conn_acquire(h);
+    if (!nc) {
+        set_err(NATS_CONNECTION_CLOSED);
+        return NULL;
+    }
     natsSubscription *sub = NULL;
-    natsStatus s = natsConnection_SubscribeSync(&sub, (natsConnection *)nc, subject);
+    natsStatus s = natsConnection_SubscribeSync(&sub, nc, subject);
     if (s != NATS_OK) {
+        conn_release(h);
         set_err(s);
         return NULL;
     }
-    return sub;
+    AvantNatsSub *sh = (AvantNatsSub *)calloc(1, sizeof(AvantNatsSub));
+    if (!sh) {
+        natsSubscription_Destroy(sub);
+        conn_release(h);
+        set_err(NATS_NO_MEMORY);
+        return NULL;
+    }
+    pthread_mutex_init(&sh->mu, NULL);
+    sh->sub = sub;
+    sh->conn = h; /* transfers our conn_acquire ref to sh */
+    sh->refcount = 1;
+    sh->closed = 0;
+    return sh;
 }
 
-void *avant_nats_queue_subscribe(void *nc, const char *subject, const char *queue) {
-    if (!nc || !nats_token_ok(subject, 1) || !nats_token_ok(queue, 0)) {
+void *avant_nats_queue_subscribe(void *handle, const char *subject, const char *queue) {
+    if (!handle || !nats_token_ok(subject, 1) || !nats_token_ok(queue, 0)) {
         set_err(NATS_INVALID_ARG);
         return NULL;
     }
+    AvantNatsConn *h = (AvantNatsConn *)handle;
+    natsConnection *nc = conn_acquire(h);
+    if (!nc) {
+        set_err(NATS_CONNECTION_CLOSED);
+        return NULL;
+    }
     natsSubscription *sub = NULL;
-    natsStatus s = natsConnection_QueueSubscribeSync(&sub, (natsConnection *)nc, subject, queue);
+    natsStatus s = natsConnection_QueueSubscribeSync(&sub, nc, subject, queue);
     if (s != NATS_OK) {
+        conn_release(h);
         set_err(s);
         return NULL;
     }
-    return sub;
+    AvantNatsSub *sh = (AvantNatsSub *)calloc(1, sizeof(AvantNatsSub));
+    if (!sh) {
+        natsSubscription_Destroy(sub);
+        conn_release(h);
+        set_err(NATS_NO_MEMORY);
+        return NULL;
+    }
+    pthread_mutex_init(&sh->mu, NULL);
+    sh->sub = sub;
+    sh->conn = h; /* transfers our conn_acquire ref to sh */
+    sh->refcount = 1;
+    sh->closed = 0;
+    return sh;
 }
 
-void *avant_nats_next_msg_nowait(void *sub) {
+void *avant_nats_next_msg_nowait(void *handle) {
+    AvantNatsSub *sh = (AvantNatsSub *)handle;
+    natsSubscription *sub = sub_acquire(sh);
     if (!sub) return NULL;
     natsMsg *msg = NULL;
-    if (natsSubscription_NextMsg(&msg, (natsSubscription *)sub, 0) != NATS_OK) {
+    natsStatus s = natsSubscription_NextMsg(&msg, sub, 0);
+    sub_release(sh);
+    if (s != NATS_OK) {
         return NULL;
     }
     return msg;
 }
 
-void *avant_nats_next_msg(void *sub, int64_t timeout_ms) {
-    if (!sub || timeout_ms < 0) {
+void *avant_nats_next_msg(void *handle, int64_t timeout_ms) {
+    if (!handle || timeout_ms < 0) {
         set_err(NATS_INVALID_ARG);
         return NULL;
     }
+    AvantNatsSub *sh = (AvantNatsSub *)handle;
+    natsSubscription *sub = sub_acquire(sh);
+    if (!sub) {
+        set_err(NATS_INVALID_SUBSCRIPTION);
+        return NULL;
+    }
     natsMsg *msg = NULL;
-    natsStatus s = natsSubscription_NextMsg(&msg, (natsSubscription *)sub, timeout_ms);
+    natsStatus s = natsSubscription_NextMsg(&msg, sub, timeout_ms);
+    sub_release(sh);
     if (s != NATS_OK) {
         set_err(s);
         return NULL;
@@ -151,8 +320,19 @@ void *avant_nats_next_msg(void *sub, int64_t timeout_ms) {
     return msg;
 }
 
-int32_t avant_nats_unsubscribe(void *sub) {
-    natsStatus s = natsSubscription_Unsubscribe((natsSubscription *)sub);
+int32_t avant_nats_unsubscribe(void *handle) {
+    if (!handle) {
+        set_err(NATS_INVALID_ARG);
+        return (int32_t)NATS_INVALID_ARG;
+    }
+    AvantNatsSub *sh = (AvantNatsSub *)handle;
+    natsSubscription *sub = sub_acquire(sh);
+    if (!sub) {
+        set_err(NATS_INVALID_SUBSCRIPTION);
+        return (int32_t)NATS_INVALID_SUBSCRIPTION;
+    }
+    natsStatus s = natsSubscription_Unsubscribe(sub);
+    sub_release(sh);
     if (s != NATS_OK) {
         set_err(s);
         return (int32_t)s;
@@ -160,18 +340,38 @@ int32_t avant_nats_unsubscribe(void *sub) {
     return 0;
 }
 
-void avant_nats_sub_destroy(void *sub) {
-    if (sub) natsSubscription_Destroy((natsSubscription *)sub);
+void avant_nats_sub_destroy(void *handle) {
+    AvantNatsSub *sh = (AvantNatsSub *)handle;
+    if (!sh) return;
+    pthread_mutex_lock(&sh->mu);
+    if (sh->closed) {
+        pthread_mutex_unlock(&sh->mu);
+        return;
+    }
+    sh->closed = 1;
+    natsSubscription *sub = sh->sub;
+    pthread_mutex_unlock(&sh->mu);
+    if (sub) {
+        natsSubscription_Unsubscribe(sub);
+    }
+    sub_release(sh);
 }
 
-int32_t avant_nats_flush(void *nc, int64_t timeout_ms) {
-    if (timeout_ms < 0) {
+int32_t avant_nats_flush(void *handle, int64_t timeout_ms) {
+    if (!handle || timeout_ms < 0) {
         set_err(NATS_INVALID_ARG);
         return (int32_t)NATS_INVALID_ARG;
     }
+    AvantNatsConn *h = (AvantNatsConn *)handle;
+    natsConnection *nc = conn_acquire(h);
+    if (!nc) {
+        set_err(NATS_CONNECTION_CLOSED);
+        return (int32_t)NATS_CONNECTION_CLOSED;
+    }
     natsStatus s = (timeout_ms > 0)
-        ? natsConnection_FlushTimeout((natsConnection *)nc, timeout_ms)
-        : natsConnection_Flush((natsConnection *)nc);
+        ? natsConnection_FlushTimeout(nc, timeout_ms)
+        : natsConnection_Flush(nc);
+    conn_release(h);
     if (s != NATS_OK) {
         set_err(s);
         return (int32_t)s;
