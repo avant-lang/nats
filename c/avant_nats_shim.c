@@ -52,6 +52,10 @@ void avant_nats_close(void *nc) {
 }
 
 int32_t avant_nats_publish(void *nc, const char *subject, const char *data, int64_t len) {
+    if (len < 0 || len > 2147483647LL) {
+        set_err(NATS_INVALID_ARG);
+        return (int32_t)NATS_INVALID_ARG;
+    }
     natsStatus s = natsConnection_Publish((natsConnection *)nc, subject, data, (int)len);
     if (s != NATS_OK) {
         set_err(s);
@@ -61,6 +65,10 @@ int32_t avant_nats_publish(void *nc, const char *subject, const char *data, int6
 }
 
 int32_t avant_nats_publish_request(void *nc, const char *subject, const char *reply, const char *data, int64_t len) {
+    if (len < 0 || len > 2147483647LL) {
+        set_err(NATS_INVALID_ARG);
+        return (int32_t)NATS_INVALID_ARG;
+    }
     natsStatus s = natsConnection_PublishRequest((natsConnection *)nc, subject, reply, data, (int)len);
     if (s != NATS_OK) {
         set_err(s);
@@ -70,6 +78,10 @@ int32_t avant_nats_publish_request(void *nc, const char *subject, const char *re
 }
 
 void *avant_nats_request(void *nc, const char *subject, const char *data, int64_t len, int64_t timeout_ms) {
+    if (len < 0 || len > 2147483647LL) {
+        set_err(NATS_INVALID_ARG);
+        return NULL;
+    }
     natsMsg *reply = NULL;
     natsStatus s = natsConnection_Request(&reply, (natsConnection *)nc, subject, data, (int)len, timeout_ms);
     if (s != NATS_OK) {
