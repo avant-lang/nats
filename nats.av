@@ -57,8 +57,9 @@ fn decode_msg(m: Ptr(Void)): Message {
 
 pub class Subscription {
   sub: Ptr(Void)?
+  client: Client
 
-  fn initialize(self.sub) {
+  fn initialize(self.sub, self.client) {
     raw = self.sub
     gc.finalize(self, () {
       if s = raw {
@@ -157,7 +158,7 @@ pub class Client {
   pub fn subscribe(subject: String): Subscription | NatsError {
     c = self.nc ?? return NatsError { msg: "connection closed" }
     if s = NatsC.avant_nats_subscribe(c, subject) {
-      return Subscription.new(s)
+      return Subscription.new(s, self)
     }
     NatsError { msg: String.from_c(NatsC.avant_nats_last_err()) }
   }
@@ -165,7 +166,7 @@ pub class Client {
   pub fn queue_subscribe(subject: String, queue: String): Subscription | NatsError {
     c = self.nc ?? return NatsError { msg: "connection closed" }
     if s = NatsC.avant_nats_queue_subscribe(c, subject, queue) {
-      return Subscription.new(s)
+      return Subscription.new(s, self)
     }
     NatsError { msg: String.from_c(NatsC.avant_nats_last_err()) }
   }
