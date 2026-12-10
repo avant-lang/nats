@@ -19,7 +19,7 @@ lib TestNatsC {
   fun blocking avant_nats_request(nc: Ptr(Void), subject: String, data: String, len: Int, timeout_ms: Int): Ptr(Void)?
   fun blocking avant_nats_subscribe(nc: Ptr(Void), subject: String): Ptr(Void)?
   fun blocking avant_nats_next_msg(sub: Ptr(Void), timeout_ms: Int): Ptr(Void)?
-  fun avant_nats_sub_destroy(sub: Ptr(Void))
+  fun blocking avant_nats_sub_destroy(sub: Ptr(Void))
   fun blocking avant_nats_flush(nc: Ptr(Void), timeout_ms: Int): Int32
   fun avant_nats_msg_destroy(m: Ptr(Void))
 }
@@ -596,6 +596,40 @@ fn main {
         }
       } else {
         t.check(false, String.from_c(TestNatsC.avant_nats_last_err()))
+      }
+      nil
+    })
+
+    // Subscription teardown/destroy under concurrent GC-allocating tasks
+    t.test("subscription teardown under concurrent tasks", () {
+      if c = nats.connect(url, 2000) {
+        defer c.close()
+        gc_task = spawn {
+          for r in 0..8 {
+            churn = Array(String).new(0)
+            for i in 0..100 {
+              churn.push("sub-teardown-${r}-${i}")
+            }
+            gc.collect()
+          }
+          1
+        }
+        closed_ok = 0
+        for i in 0..12 {
+          if sub = c.subscribe("teardown.concurrent.${i}") {
+            _ = c.flush(2000)
+            sub.close()
+            if sub.is_closed() {
+              closed_ok = closed_ok + 1
+            }
+          } else e {
+            t.check(false, e.message())
+          }
+        }
+        t.check((gc_task.join() ?? 0) == 1, "concurrent gc task finished during sub teardown")
+        t.check(closed_ok == 12, "all subscriptions torn down cleanly under concurrent tasks")
+      } else e {
+        t.check(false, e.message())
       }
       nil
     })

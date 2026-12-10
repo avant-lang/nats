@@ -16,7 +16,7 @@ lib NatsC {
   fun avant_nats_next_msg_nowait(sub: Ptr(Void)): Ptr(Void)?
   fun blocking avant_nats_next_msg(sub: Ptr(Void), timeout_ms: Int): Ptr(Void)?
   fun blocking avant_nats_unsubscribe(sub: Ptr(Void)): Int32
-  fun avant_nats_sub_destroy(sub: Ptr(Void))
+  fun blocking avant_nats_sub_destroy(sub: Ptr(Void))
   fun blocking avant_nats_flush(nc: Ptr(Void), timeout_ms: Int): Int32
   fun avant_nats_msg_subject(m: Ptr(Void)): Ptr(UInt8)
   fun avant_nats_msg_reply(m: Ptr(Void)): Ptr(UInt8)?
