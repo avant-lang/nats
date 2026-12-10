@@ -22,6 +22,10 @@ const char *avant_nats_last_err(void) {
     return g_last_err;
 }
 
+static int64_t clamp_timeout_ms(int64_t ms) {
+    return ms > 3153600000000LL ? 3153600000000LL : ms;
+}
+
 typedef struct {
     pthread_mutex_t mu;
     natsConnection *nc;
@@ -111,7 +115,7 @@ void *avant_nats_connect(const char *url, int64_t timeout_ms) {
     }
     s = natsOptions_SetURL(opts, url);
     if (s == NATS_OK && timeout_ms > 0) {
-        s = natsOptions_SetTimeout(opts, timeout_ms);
+        s = natsOptions_SetTimeout(opts, clamp_timeout_ms(timeout_ms));
     }
     natsConnection *nc = NULL;
     if (s == NATS_OK) {
@@ -215,7 +219,7 @@ void *avant_nats_request(void *handle, const char *subject, const char *data, in
         return NULL;
     }
     natsMsg *reply = NULL;
-    natsStatus s = natsConnection_Request(&reply, nc, subject, data, (int)len, timeout_ms);
+    natsStatus s = natsConnection_Request(&reply, nc, subject, data, (int)len, clamp_timeout_ms(timeout_ms));
     conn_release(h);
     if (s != NATS_OK) {
         set_err(s);
@@ -340,7 +344,7 @@ void *avant_nats_next_msg(void *handle, int64_t timeout_ms) {
         return NULL;
     }
     natsMsg *msg = NULL;
-    natsStatus s = natsSubscription_NextMsg(&msg, sub, timeout_ms);
+    natsStatus s = natsSubscription_NextMsg(&msg, sub, clamp_timeout_ms(timeout_ms));
     sub_release(sh);
     if (s != NATS_OK) {
         set_err(s);
@@ -398,7 +402,7 @@ int32_t avant_nats_flush(void *handle, int64_t timeout_ms) {
         return (int32_t)NATS_CONNECTION_CLOSED;
     }
     natsStatus s = (timeout_ms > 0)
-        ? natsConnection_FlushTimeout(nc, timeout_ms)
+        ? natsConnection_FlushTimeout(nc, clamp_timeout_ms(timeout_ms))
         : natsConnection_Flush(nc);
     conn_release(h);
     if (s != NATS_OK) {

@@ -700,6 +700,35 @@ fn main {
       }
       nil
     })
+
+    // Extreme timeout_ms values are clamped so libnats deadline arithmetic never overflows
+    t.test("extreme timeout_ms values succeed without deadline overflow", () {
+      max_i64 = 9223372036854775807
+      if c = nats.connect(url, max_i64) {
+        defer c.close()
+        t.check(is_ok(c.flush(max_i64)), "flush with Int64 max timeout succeeds")
+        if rep = c.request("rpc.echo", "max-timeout", max_i64) {
+          t.check(rep.data == "echo:max-timeout", "request with Int64 max timeout succeeds")
+        } else e {
+          t.check(false, e.message())
+        }
+        if sub = c.subscribe("timeout.max.test") {
+          defer sub.close()
+          t.check(is_ok(c.publish("timeout.max.test", "queued-ok")), "publish for max timeout next_msg ok")
+          t.check(is_ok(c.flush(max_i64)), "flush before max timeout next_msg ok")
+          if m = sub.next_msg(max_i64) {
+            t.check(m.data == "queued-ok", "next_msg with Int64 max timeout succeeds")
+          } else e {
+            t.check(false, e.message())
+          }
+        } else e {
+          t.check(false, e.message())
+        }
+      } else e {
+        t.check(false, e.message())
+      }
+      nil
+    })
   } else {
     t.check(false, "server failed to bind")
   }
