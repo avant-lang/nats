@@ -1,7 +1,28 @@
 import nats
+import std.gc
 import std.net
 import std.sync
 import std.testing
+import std.time
+
+lib TestNatsC {
+  struct Conn {
+    _unused: Int32
+  }
+  struct Sub {
+    _unused: Int32
+  }
+
+  fun blocking avant_nats_connect(url: String, timeout_ms: Int): Ptr(Void)?
+  fun avant_nats_last_err: Ptr(UInt8)
+  fun blocking avant_nats_close(nc: Ptr(Void))
+  fun blocking avant_nats_request(nc: Ptr(Void), subject: String, data: String, len: Int, timeout_ms: Int): Ptr(Void)?
+  fun blocking avant_nats_subscribe(nc: Ptr(Void), subject: String): Ptr(Void)?
+  fun blocking avant_nats_next_msg(sub: Ptr(Void), timeout_ms: Int): Ptr(Void)?
+  fun avant_nats_sub_destroy(sub: Ptr(Void))
+  fun blocking avant_nats_flush(nc: Ptr(Void), timeout_ms: Int): Int32
+  fun avant_nats_msg_destroy(m: Ptr(Void))
+}
 
 fn is_ok(r: Void | nats.NatsError): Bool {
   switch r {
@@ -17,41 +38,8 @@ fn err_msg(r: Void | nats.NatsError): String {
   }
 }
 
-fn read_line(conn: net.TcpConn, buf: Buf, pos: Array(Int)): String? {
-  while true {
-    i = pos[0]
-    while i + 1 < buf.size {
-      if buf[i] == 13 && buf[i + 1] == 10 {
-        line = buf.slice(pos[0], i).to_s()
-        pos[0] = i + 2
-        return line
-      }
-      i += 1
-    }
-    if n = conn.read_into(buf, 4096) {
-      if n == 0 {
-        return nil
-      }
-    } else _ {
-      return nil
-    }
-  }
-  nil
-}
-
-fn read_payload(conn: net.TcpConn, buf: Buf, pos: Array(Int), need: Int): String? {
-  while buf.size - pos[0] < need + 2 {
-    if n = conn.read_into(buf, 4096) {
-      if n == 0 {
-        return nil
-      }
-    } else _ {
-      return nil
-    }
-  }
-  s = buf.slice(pos[0], pos[0] + need).to_s()
-  pos[0] = pos[0] + need + 2
-  s
+fn is_timeout_err(msg: String): Bool {
+  msg.contains("timed out") || msg.contains("temporarily unavailable") || msg.contains("again") || msg.contains("would block")
 }
 
 fn match_subject(pattern: String, subj: String): Bool {
@@ -62,84 +50,180 @@ fn match_subject(pattern: String, subj: String): Bool {
     prefix = pattern.slice(0, pattern.size - 1)
     return subj.starts_with(prefix)
   }
+  if pattern.ends_with(".>") {
+    prefix = pattern.slice(0, pattern.size - 1)
+    return subj.starts_with(prefix)
+  }
   false
 }
 
-fn serve_nats(conn: net.TcpConn) {
-  defer conn.close()
-  _ = conn.write("INFO {\"server_id\":\"AVANT\",\"version\":\"2.10.0\",\"proto\":1,\"max_payload\":1048576}\r\n")
-  buf = Buf.new()
-  pos = [0]
-  // sid -> subject pattern
-  subs = Hash(String, String).new()
+class MockClient {
+  conn: net.TcpConn
+  buf: Buf
+  pos: Int
+  subs: Hash(String, String)
+  alive: Bool
 
-  while true {
-    if line = read_line(conn, buf, pos) {
-      if line.starts_with("CONNECT") {
-        // accepted
-      } else if line == "PING" {
-        _ = conn.write("PONG\r\n")
-      } else if line.starts_with("SUB ") {
-        parts = line.split(" ")
-        if parts.size == 3 {
-          subs[parts[2]] = parts[1]
-        } else if parts.size == 4 {
-          subs[parts[3]] = parts[1]
-        }
-      } else if line.starts_with("UNSUB ") {
-        parts = line.split(" ")
-        if parts.size >= 2 {
-          subs.delete(parts[1])
-        }
-      } else if line.starts_with("PUB ") {
-        parts = line.split(" ")
-        subj = parts[1]
-        reply = ""
-        n = 0
-        if parts.size == 3 {
-          n = parts[2].to_i() ?? 0
-        } else if parts.size == 4 {
-          reply = parts[2]
-          n = parts[3].to_i() ?? 0
-        }
-        if payload = read_payload(conn, buf, pos, n) {
-          // Auto-echo requests sent to "rpc.echo"
-          if subj == "rpc.echo" && reply.size > 0 {
-            ans = "echo:" + payload
-            for sid in subs.keys() {
-              if match_subject(subs.get(sid) ?? "", reply) {
-                _ = conn.write("MSG ${reply} ${sid} ${ans.size}\r\n${ans}\r\n")
+  fn initialize(self.conn) {
+    self.buf = Buf.new()
+    self.pos = 0
+    self.subs = Hash(String, String).new()
+    self.alive = true
+  }
+}
+
+fn find_crlf(buf: Buf, start: Int): Int {
+  i = start
+  while i + 1 < buf.size {
+    if buf[i] == 13 && buf[i + 1] == 10 {
+      return i
+    }
+    i += 1
+  }
+  -1
+}
+
+fn process_client(mc: MockClient, clients: Array(MockClient)) {
+  if !mc.alive {
+    return
+  }
+  if n = mc.conn.read_into(mc.buf, 4096) {
+    if n == 0 {
+      mc.alive = false
+      mc.conn.close()
+      return
+    }
+  } else e {
+    if !is_timeout_err(e.message()) {
+      mc.alive = false
+      mc.conn.close()
+      return
+    }
+  }
+
+  while mc.alive {
+    eol = find_crlf(mc.buf, mc.pos)
+    if eol < 0 {
+      break
+    }
+    line = mc.buf.slice(mc.pos, eol).to_s()
+    next_pos = eol + 2
+
+    if line.starts_with("CONNECT") {
+      mc.pos = next_pos
+    } else if line == "PING" {
+      mc.pos = next_pos
+      _ = mc.conn.write("PONG\r\n")
+    } else if line.starts_with("SUB ") {
+      mc.pos = next_pos
+      parts = line.split(" ")
+      if parts.size == 3 {
+        mc.subs[parts[2]] = parts[1]
+      } else if parts.size == 4 {
+        mc.subs[parts[3]] = parts[1]
+      }
+    } else if line.starts_with("UNSUB ") {
+      mc.pos = next_pos
+      parts = line.split(" ")
+      if parts.size >= 2 {
+        mc.subs.delete(parts[1])
+      }
+    } else if line.starts_with("PUB ") {
+      parts = line.split(" ")
+      subj = parts[1]
+      reply = ""
+      need = 0
+      if parts.size == 3 {
+        need = parts[2].to_i() ?? 0
+      } else if parts.size == 4 {
+        reply = parts[2]
+        need = parts[3].to_i() ?? 0
+      }
+      if mc.buf.size - next_pos < need + 2 {
+        // Wait for remaining payload bytes on next read
+        break
+      }
+      payload = mc.buf.slice(next_pos, next_pos + need).to_s()
+      mc.pos = next_pos + need + 2
+
+      // Auto-echo requests sent to "rpc.echo"
+      if subj == "rpc.echo" && reply.size > 0 {
+        ans = "echo:" + payload
+        for c in clients {
+          if c.alive {
+            for sid in c.subs.keys() {
+              if match_subject(c.subs.get(sid) ?? "", reply) {
+                _ = c.conn.write("MSG ${reply} ${sid} ${ans.size}\r\n${ans}\r\n")
               }
             }
-          } else {
-            for sid in subs.keys() {
-              if match_subject(subs.get(sid) ?? "", subj) {
+          }
+        }
+      } else {
+        for c in clients {
+          if c.alive {
+            for sid in c.subs.keys() {
+              if match_subject(c.subs.get(sid) ?? "", subj) {
                 if reply.size > 0 {
-                  _ = conn.write("MSG ${subj} ${sid} ${reply} ${payload.size}\r\n${payload}\r\n")
+                  _ = c.conn.write("MSG ${subj} ${sid} ${reply} ${payload.size}\r\n${payload}\r\n")
                 } else {
-                  _ = conn.write("MSG ${subj} ${sid} ${payload.size}\r\n${payload}\r\n")
+                  _ = c.conn.write("MSG ${subj} ${sid} ${payload.size}\r\n${payload}\r\n")
                 }
               }
             }
           }
-        } else {
-          break
         }
       }
     } else {
-      break
+      mc.pos = next_pos
     }
   }
+}
+
+fn subscribe_detached(url: String, subject: String): nats.Subscription | nats.NatsError {
+  c = nats.connect(url, 2000)?
+  sub = c.subscribe(subject)?
+  c.flush(2000)?
+  sub
 }
 
 fn main {
   t = testing.Test.new()
   port_ch = sync.Channel(Int).new(1)
+  stop_ch = sync.Channel(Bool).new(1)
   server = spawn {
     if listener = net.TcpListener.listen("127.0.0.1", 0) {
       port_ch.send(listener.port())
-      if conn = listener.accept() {
-        serve_nats(conn)
+      clients: Array(MockClient) = []
+      while stop_ch.recv(0).is_nil() {
+        accept_ms = if clients.size > 0 { 2 } else { 10 }
+        if conn = listener.accept(accept_ms) {
+          _ = conn.set_read_timeout(2)
+          _ = conn.write("INFO {\"server_id\":\"AVANT\",\"version\":\"2.10.0\",\"proto\":1,\"max_payload\":1048576}\r\n")
+          clients.push(MockClient.new(conn))
+        } else _ {
+          // timeout
+        }
+        has_dead = false
+        for mc in clients {
+          process_client(mc, clients)
+          if !mc.alive {
+            has_dead = true
+          }
+        }
+        if has_dead {
+          kept: Array(MockClient) = []
+          for mc in clients {
+            if mc.alive {
+              kept.push(mc)
+            }
+          }
+          clients = kept
+        }
+      }
+      for mc in clients {
+        if mc.alive {
+          mc.conn.close()
+        }
       }
       listener.close()
     } else _ {
@@ -273,11 +357,16 @@ fn main {
         t.check(false, e.message())
       }
 
-      // Connect failure & embedded NUL rejection
+      // Connect failure, negative timeout, & embedded NUL rejection
       if _ = nats.connect("nats://127.0.0.1:1", 200) {
         t.check(false, "connect refused expected")
       } else e {
         t.check(e.message().size > 0, "connect error msg")
+      }
+      if _ = nats.connect(url, -1) {
+        t.check(false, "connect negative timeout expected error")
+      } else e {
+        t.check(e.message().size > 0, "connect negative timeout rejected")
       }
       if _ = nats.connect("nats://127.0.0.1:${port}${chr(0)}extra", 200) {
         t.check(false, "connect NUL url expected error")
@@ -286,9 +375,234 @@ fn main {
       }
       nil
     })
+
+    // Subscription roots parent Client across GC cycles
+    t.test("subscription roots parent client across gc", () {
+      if sub = subscribe_detached(url, "gc.rooted") {
+        defer sub.close()
+        for round in 0..5 {
+          churn = Array(String).new(0)
+          for i in 0..200 {
+            churn.push("gc-churn-${round}-${i}")
+          }
+          gc.collect()
+        }
+        t.check(!sub.is_closed(), "detached sub still open after gc")
+        if pub_c = nats.connect(url, 2000) {
+          defer pub_c.close()
+          t.check(is_ok(pub_c.publish("gc.rooted", "still-alive")), "second client publish ok")
+          t.check(is_ok(pub_c.flush(2000)), "second client flush ok")
+          if m = sub.next_msg(1000) {
+            t.check(m.subject == "gc.rooted" && m.data == "still-alive", "detached sub received msg after gc")
+          } else e {
+            t.check(false, "detached sub next_msg failed: ${e.message()}")
+          }
+        } else e {
+          t.check(false, e.message())
+        }
+      } else e {
+        t.check(false, e.message())
+      }
+      nil
+    })
+
+    // Token validation (CR, LF, space, DEL, wildcards) and embedded NUL
+    t.test("token validation and embedded NUL rejection", () {
+      if c = nats.connect(url, 2000) {
+        defer c.close()
+
+        bad_tokens = ["a\rb", "a\nb", "a b", "a${chr(127)}b"]
+        bad_labels = ["cr", "lf", "space", "del"]
+        for i in 0..bad_tokens.size {
+          tok = bad_tokens[i]
+          lbl = bad_labels[i]
+          t.check(err_msg(c.publish(tok, "x")).size > 0, "publish rejects ${lbl}")
+          t.check(err_msg(c.publish_request(tok, "reply.ok", "x")).size > 0, "publish_request subject rejects ${lbl}")
+          t.check(err_msg(c.publish_request("subj.ok", tok, "x")).size > 0, "publish_request reply rejects ${lbl}")
+          if _ = c.request(tok, "x", 500) {
+            t.check(false, "request should reject ${lbl}")
+          } else e {
+            t.check(e.message().size > 0, "request rejects ${lbl}")
+          }
+          if _ = c.subscribe(tok) {
+            t.check(false, "subscribe should reject ${lbl}")
+          } else e {
+            t.check(e.message().size > 0, "subscribe rejects ${lbl}")
+          }
+          if _ = c.queue_subscribe(tok, "q.ok") {
+            t.check(false, "queue_subscribe subject should reject ${lbl}")
+          } else e {
+            t.check(e.message().size > 0, "queue_subscribe subject rejects ${lbl}")
+          }
+          if _ = c.queue_subscribe("subj.ok", tok) {
+            t.check(false, "queue_subscribe queue should reject ${lbl}")
+          } else e {
+            t.check(e.message().size > 0, "queue_subscribe queue rejects ${lbl}")
+          }
+        }
+
+        wildcards = ["a.*", "a.>"]
+        wc_labels = ["star", "gt"]
+        for i in 0..wildcards.size {
+          wc = wildcards[i]
+          lbl = wc_labels[i]
+          t.check(err_msg(c.publish(wc, "x")).size > 0, "publish rejects wildcard ${lbl}")
+          t.check(err_msg(c.publish_request(wc, "reply.ok", "x")).size > 0, "publish_request subject rejects wildcard ${lbl}")
+          t.check(err_msg(c.publish_request("subj.ok", wc, "x")).size > 0, "publish_request reply rejects wildcard ${lbl}")
+          if _ = c.request(wc, "x", 500) {
+            t.check(false, "request should reject wildcard ${lbl}")
+          } else e {
+            t.check(e.message().size > 0, "request rejects wildcard ${lbl}")
+          }
+          if _ = c.queue_subscribe("subj.ok", wc) {
+            t.check(false, "queue_subscribe queue should reject wildcard ${lbl}")
+          } else e {
+            t.check(e.message().size > 0, "queue_subscribe queue rejects wildcard ${lbl}")
+          }
+        }
+
+        // Wildcards remain allowed in subscribe / queue_subscribe subject
+        if ws = c.subscribe("wild.*") {
+          ws.close()
+          t.check(true, "subscribe allows wildcard *")
+        } else e {
+          t.check(false, e.message())
+        }
+        if wqs = c.queue_subscribe("wild.>", "workers") {
+          wqs.close()
+          t.check(true, "queue_subscribe allows wildcard > in subject")
+        } else e {
+          t.check(false, e.message())
+        }
+
+        // Embedded NUL rejection across all token positions
+        nul_tok = "a${chr(0)}b"
+        t.check(err_msg(c.publish(nul_tok, "x")).contains("NUL"), "publish rejects embedded NUL")
+        t.check(err_msg(c.publish_request(nul_tok, "reply.ok", "x")).contains("NUL"), "publish_request subject rejects embedded NUL")
+        t.check(err_msg(c.publish_request("subj.ok", nul_tok, "x")).contains("NUL"), "publish_request reply rejects embedded NUL")
+        if _ = c.request(nul_tok, "x", 500) {
+          t.check(false, "request should reject embedded NUL")
+        } else e {
+          t.check(e.message().contains("NUL"), "request rejects embedded NUL")
+        }
+        if _ = c.subscribe(nul_tok) {
+          t.check(false, "subscribe should reject embedded NUL")
+        } else e {
+          t.check(e.message().contains("NUL"), "subscribe rejects embedded NUL")
+        }
+        if _ = c.queue_subscribe(nul_tok, "q.ok") {
+          t.check(false, "queue_subscribe subject should reject embedded NUL")
+        } else e {
+          t.check(e.message().contains("NUL"), "queue_subscribe subject rejects embedded NUL")
+        }
+        if _ = c.queue_subscribe("subj.ok", nul_tok) {
+          t.check(false, "queue_subscribe queue should reject embedded NUL")
+        } else e {
+          t.check(e.message().contains("NUL"), "queue_subscribe queue rejects embedded NUL")
+        }
+      } else e {
+        t.check(false, e.message())
+      }
+      nil
+    })
+
+    // Negative timeouts (empty & queued) and parent close propagating to sub.is_closed
+    t.test("negative timeouts and parent close state", () {
+      if c = nats.connect(url, 2000) {
+        // Negative timeout on request
+        if _ = c.request("rpc.echo", "x", -1) {
+          t.check(false, "request negative timeout expected error")
+        } else e {
+          t.check(e.message().size > 0, "request negative timeout rejected")
+        }
+
+        if sub = c.subscribe("neg.timeout") {
+          // Negative timeout on empty queue
+          if _ = sub.next_msg(-1) {
+            t.check(false, "next_msg negative timeout on empty queue expected error")
+          } else e {
+            t.check(e.message().size > 0, "next_msg negative timeout on empty queue rejected")
+          }
+
+          // Negative timeout validated before nowait fast path when message is queued
+          t.check(is_ok(c.publish("neg.timeout", "queued-payload")), "publish queued msg ok")
+          t.check(is_ok(c.flush(2000)), "flush queued msg ok")
+          time.sleep_ms(20)
+          if _ = sub.next_msg(-1) {
+            t.check(false, "next_msg negative timeout with queued msg expected error")
+          } else e {
+            t.check(e.message().size > 0, "next_msg negative timeout rejected before nowait")
+          }
+          if m = sub.next_msg(1000) {
+            t.check(m.data == "queued-payload", "queued msg preserved after rejected negative timeout")
+          } else e {
+            t.check(false, "queued msg lost after negative timeout: ${e.message()}")
+          }
+
+          // sub.is_closed() reflects parent client close without closing sub directly
+          t.check(!sub.is_closed(), "sub open before parent close")
+          c.close()
+          t.check(sub.is_closed(), "sub reports closed after parent client close")
+          sub.close()
+        } else e {
+          t.check(false, e.message())
+          c.close()
+        }
+      } else e {
+        t.check(false, e.message())
+      }
+      nil
+    })
+
+    // Concurrent close while blocked in next_msg and request
+    t.test("concurrent close during blocked next_msg and request", () {
+      if raw_nc = TestNatsC.avant_nats_connect(url, 2000) {
+        if raw_sh = TestNatsC.avant_nats_subscribe(raw_nc, "concurrent.close") {
+          _ = TestNatsC.avant_nats_flush(raw_nc, 2000)
+          nc_ptr = raw_nc.as(Conn)
+          sh_ptr = raw_sh.as(Sub)
+          sub_task = spawn {
+            if m = TestNatsC.avant_nats_next_msg(sh_ptr, 5000) {
+              TestNatsC.avant_nats_msg_destroy(m)
+              "unexpected-msg"
+            } else {
+              String.from_c(TestNatsC.avant_nats_last_err())
+            }
+          }
+          req_task = spawn {
+            if m = TestNatsC.avant_nats_request(nc_ptr, "rpc.nobody", "x", 1, 5000) {
+              TestNatsC.avant_nats_msg_destroy(m)
+              "unexpected-reply"
+            } else {
+              String.from_c(TestNatsC.avant_nats_last_err())
+            }
+          }
+          time.sleep_ms(40)
+          TestNatsC.avant_nats_sub_destroy(raw_sh)
+          TestNatsC.avant_nats_close(raw_nc)
+          if sub_res = sub_task.join() {
+            t.check(sub_res.size > 0 && sub_res != "unexpected-msg", "blocked next_msg exited cleanly on sub.close")
+          } else _ {
+            t.check(false, "sub_task failed to join")
+          }
+          if req_res = req_task.join() {
+            t.check(req_res.size > 0 && req_res != "unexpected-reply", "blocked request exited cleanly on c.close")
+          } else _ {
+            t.check(false, "req_task failed to join")
+          }
+        } else {
+          t.check(false, String.from_c(TestNatsC.avant_nats_last_err()))
+          TestNatsC.avant_nats_close(raw_nc)
+        }
+      } else {
+        t.check(false, String.from_c(TestNatsC.avant_nats_last_err()))
+      }
+      nil
+    })
   } else {
     t.check(false, "server failed to bind")
   }
+  _ = stop_ch.send(true)
   _ = server.join()
   t.finish()
 }
