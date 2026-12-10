@@ -104,6 +104,15 @@ pub class Subscription {
   }
 }
 
+fn has_nul(s: String): Bool {
+  for i in 0..s.size {
+    if s[i] == 0 {
+      return true
+    }
+  }
+  false
+}
+
 pub class Client {
   nc: Ptr(Void)?
 
@@ -117,6 +126,9 @@ pub class Client {
   }
 
   pub fn self.connect(url: String = "nats://127.0.0.1:4222", timeout_ms: Int = 5000): Client | NatsError {
+    if has_nul(url) {
+      return NatsError { msg: "invalid url: embedded NUL byte" }
+    }
     if c = NatsC.avant_nats_connect(url, timeout_ms) {
       return Client.new(c)
     }
@@ -137,6 +149,9 @@ pub class Client {
 
   pub fn publish(subject: String, payload: String): Void | NatsError {
     c = self.nc ?? return NatsError { msg: "connection closed" }
+    if has_nul(subject) {
+      return NatsError { msg: "invalid subject: embedded NUL byte" }
+    }
     if NatsC.avant_nats_publish(c, subject, payload, payload.size) != 0 {
       return NatsError { msg: String.from_c(NatsC.avant_nats_last_err()) }
     }
@@ -144,6 +159,9 @@ pub class Client {
 
   pub fn publish_request(subject: String, reply: String, payload: String): Void | NatsError {
     c = self.nc ?? return NatsError { msg: "connection closed" }
+    if has_nul(subject) || has_nul(reply) {
+      return NatsError { msg: "invalid subject or reply: embedded NUL byte" }
+    }
     if NatsC.avant_nats_publish_request(c, subject, reply, payload, payload.size) != 0 {
       return NatsError { msg: String.from_c(NatsC.avant_nats_last_err()) }
     }
@@ -151,6 +169,9 @@ pub class Client {
 
   pub fn request(subject: String, payload: String, timeout_ms: Int = 5000): Message | NatsError {
     c = self.nc ?? return NatsError { msg: "connection closed" }
+    if has_nul(subject) {
+      return NatsError { msg: "invalid subject: embedded NUL byte" }
+    }
     if m = NatsC.avant_nats_request(c, subject, payload, payload.size, timeout_ms) {
       defer NatsC.avant_nats_msg_destroy(m)
       return decode_msg(m)
@@ -160,6 +181,9 @@ pub class Client {
 
   pub fn subscribe(subject: String): Subscription | NatsError {
     c = self.nc ?? return NatsError { msg: "connection closed" }
+    if has_nul(subject) {
+      return NatsError { msg: "invalid subject: embedded NUL byte" }
+    }
     if s = NatsC.avant_nats_subscribe(c, subject) {
       return Subscription.new(s, self)
     }
@@ -168,6 +192,9 @@ pub class Client {
 
   pub fn queue_subscribe(subject: String, queue: String): Subscription | NatsError {
     c = self.nc ?? return NatsError { msg: "connection closed" }
+    if has_nul(subject) || has_nul(queue) {
+      return NatsError { msg: "invalid subject or queue: embedded NUL byte" }
+    }
     if s = NatsC.avant_nats_queue_subscribe(c, subject, queue) {
       return Subscription.new(s, self)
     }
