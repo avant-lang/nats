@@ -99,6 +99,10 @@ static void sub_release(AvantNatsSub *h) {
 }
 
 void *avant_nats_connect(const char *url, int64_t timeout_ms) {
+    if (timeout_ms < 0) {
+        set_err(NATS_INVALID_ARG);
+        return NULL;
+    }
     natsOptions *opts = NULL;
     natsStatus s = natsOptions_Create(&opts);
     if (s != NATS_OK) {
