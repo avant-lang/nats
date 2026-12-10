@@ -273,11 +273,16 @@ fn main {
         t.check(false, e.message())
       }
 
-      // Connect failure
+      // Connect failure & embedded NUL rejection
       if _ = nats.connect("nats://127.0.0.1:1", 200) {
         t.check(false, "connect refused expected")
       } else e {
         t.check(e.message().size > 0, "connect error msg")
+      }
+      if _ = nats.connect("nats://127.0.0.1:${port}${chr(0)}extra", 200) {
+        t.check(false, "connect NUL url expected error")
+      } else e {
+        t.check(e.message().contains("NUL"), "connect NUL url rejected")
       }
       nil
     })
