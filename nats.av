@@ -74,6 +74,9 @@ pub class Subscription {
 
   pub fn next_msg(timeout_ms: Int = 5000): Message | NatsError {
     s = self.sub ?? return NatsError { msg: "subscription closed" }
+    if timeout_ms < 0 {
+      return NatsError { msg: "Invalid Argument" }
+    }
     if m = NatsC.avant_nats_next_msg_nowait(s) {
       defer NatsC.avant_nats_msg_destroy(m)
       return decode_msg(m)
