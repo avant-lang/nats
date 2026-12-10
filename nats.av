@@ -13,7 +13,8 @@ lib NatsC {
   fun blocking avant_nats_request(nc: Ptr(Void), subject: String, data: String, len: Int, timeout_ms: Int): Ptr(Void)?
   fun blocking avant_nats_subscribe(nc: Ptr(Void), subject: String): Ptr(Void)?
   fun blocking avant_nats_queue_subscribe(nc: Ptr(Void), subject: String, queue: String): Ptr(Void)?
-  fun avant_nats_next_msg_nowait(sub: Ptr(Void)): Ptr(Void)?
+  fun avant_nats_next_msg_nowait_status(sub: Ptr(Void)): Ptr(Void)?
+  fun avant_nats_is_timeout_sentinel(p: Ptr(Void)): Int32
   fun blocking avant_nats_next_msg(sub: Ptr(Void), timeout_ms: Int): Ptr(Void)?
   fun blocking avant_nats_unsubscribe(sub: Ptr(Void)): Int32
   fun blocking avant_nats_sub_destroy(sub: Ptr(Void))
@@ -77,9 +78,13 @@ pub class Subscription {
     if timeout_ms < 0 {
       return NatsError { msg: "Invalid Argument" }
     }
-    if m = NatsC.avant_nats_next_msg_nowait(s) {
-      defer NatsC.avant_nats_msg_destroy(m)
-      return decode_msg(m)
+    if m = NatsC.avant_nats_next_msg_nowait_status(s) {
+      if NatsC.avant_nats_is_timeout_sentinel(m) == 0 {
+        defer NatsC.avant_nats_msg_destroy(m)
+        return decode_msg(m)
+      }
+    } else {
+      return NatsError { msg: String.from_c(NatsC.avant_nats_last_err()) }
     }
     if m = NatsC.avant_nats_next_msg(s, timeout_ms) {
       defer NatsC.avant_nats_msg_destroy(m)

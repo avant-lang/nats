@@ -290,17 +290,42 @@ void *avant_nats_queue_subscribe(void *handle, const char *subject, const char *
     return sh;
 }
 
-void *avant_nats_next_msg_nowait(void *handle) {
+static char g_nowait_timeout_sentinel;
+
+int32_t avant_nats_is_timeout_sentinel(const void *p) {
+    return p == (const void *)&g_nowait_timeout_sentinel ? 1 : 0;
+}
+
+void *avant_nats_next_msg_nowait_status(void *handle) {
+    if (!handle) {
+        set_err(NATS_INVALID_ARG);
+        return NULL;
+    }
     AvantNatsSub *sh = (AvantNatsSub *)handle;
     natsSubscription *sub = sub_acquire(sh);
-    if (!sub) return NULL;
+    if (!sub) {
+        set_err(NATS_INVALID_SUBSCRIPTION);
+        return NULL;
+    }
     natsMsg *msg = NULL;
     natsStatus s = natsSubscription_NextMsg(&msg, sub, 0);
     sub_release(sh);
-    if (s != NATS_OK) {
+    if (s == NATS_OK) {
+        return msg;
+    }
+    if (s == NATS_TIMEOUT) {
+        return (void *)&g_nowait_timeout_sentinel;
+    }
+    set_err(s);
+    return NULL;
+}
+
+void *avant_nats_next_msg_nowait(void *handle) {
+    void *m = avant_nats_next_msg_nowait_status(handle);
+    if (m == (void *)&g_nowait_timeout_sentinel) {
         return NULL;
     }
-    return msg;
+    return m;
 }
 
 void *avant_nats_next_msg(void *handle, int64_t timeout_ms) {

@@ -18,7 +18,10 @@ lib TestNatsC {
   fun blocking avant_nats_close(nc: Ptr(Void))
   fun blocking avant_nats_request(nc: Ptr(Void), subject: String, data: String, len: Int, timeout_ms: Int): Ptr(Void)?
   fun blocking avant_nats_subscribe(nc: Ptr(Void), subject: String): Ptr(Void)?
+  fun avant_nats_next_msg_nowait_status(sub: Ptr(Void)): Ptr(Void)?
+  fun avant_nats_is_timeout_sentinel(p: Ptr(Void)): Int32
   fun blocking avant_nats_next_msg(sub: Ptr(Void), timeout_ms: Int): Ptr(Void)?
+  fun blocking avant_nats_unsubscribe(sub: Ptr(Void)): Int32
   fun blocking avant_nats_sub_destroy(sub: Ptr(Void))
   fun blocking avant_nats_flush(nc: Ptr(Void), timeout_ms: Int): Int32
   fun avant_nats_msg_destroy(m: Ptr(Void))
@@ -630,6 +633,70 @@ fn main {
         t.check(closed_ok == 12, "all subscriptions torn down cleanly under concurrent tasks")
       } else e {
         t.check(false, e.message())
+      }
+      nil
+    })
+
+    // next_msg nowait fast-path distinguishes NATS_TIMEOUT from non-timeout errors
+    t.test("next_msg surfaces non-timeout nowait status immediately", () {
+      if c = nats.connect(url, 2000) {
+        if sub = c.subscribe("nowait.unsub") {
+          t.check(is_ok(c.flush(2000)), "flush before unsub ok")
+          t.check(is_ok(sub.unsubscribe()), "unsubscribe ok for nowait test")
+          t0 = time.now().sec
+          if _ = sub.next_msg(5000) {
+            t.check(false, "next_msg on unsubscribed sub expected error")
+          } else e {
+            elapsed = time.now().sec - t0
+            t.check(e.message().size > 0 && elapsed < 2, "next_msg on unsubscribed sub failed immediately")
+          }
+          sub.close()
+        } else e {
+          t.check(false, e.message())
+        }
+
+        if sub2 = c.subscribe("nowait.closed_conn") {
+          t.check(is_ok(c.flush(2000)), "flush before client close ok")
+          c.close()
+          t1 = time.now().sec
+          if _ = sub2.next_msg(5000) {
+            t.check(false, "next_msg on closed client expected error")
+          } else e {
+            elapsed2 = time.now().sec - t1
+            t.check(e.message().size > 0 && elapsed2 < 2, "next_msg on closed client failed immediately")
+          }
+          sub2.close()
+        } else e {
+          t.check(false, e.message())
+          c.close()
+        }
+      } else e {
+        t.check(false, e.message())
+      }
+
+      // Direct shim fast-path check: timeout sentinel on empty active sub vs nil + last_err on unsubscribed sub
+      if raw_nc = TestNatsC.avant_nats_connect(url, 2000) {
+        if raw_sh = TestNatsC.avant_nats_subscribe(raw_nc, "nowait.sentinel") {
+          _ = TestNatsC.avant_nats_flush(raw_nc, 2000)
+          if p = TestNatsC.avant_nats_next_msg_nowait_status(raw_sh) {
+            t.check(TestNatsC.avant_nats_is_timeout_sentinel(p) == 1, "nowait_status returns timeout sentinel when queue empty")
+          } else {
+            t.check(false, "nowait_status on active empty sub should return timeout sentinel")
+          }
+          _ = TestNatsC.avant_nats_unsubscribe(raw_sh)
+          if _ = TestNatsC.avant_nats_next_msg_nowait_status(raw_sh) {
+            t.check(false, "nowait_status on unsubscribed sub should return nil")
+          } else {
+            err = String.from_c(TestNatsC.avant_nats_last_err())
+            t.check(err.size > 0, "nowait_status on unsubscribed sub sets last_err immediately")
+          }
+          TestNatsC.avant_nats_sub_destroy(raw_sh)
+        } else {
+          t.check(false, String.from_c(TestNatsC.avant_nats_last_err()))
+        }
+        TestNatsC.avant_nats_close(raw_nc)
+      } else {
+        t.check(false, String.from_c(TestNatsC.avant_nats_last_err()))
       }
       nil
     })
