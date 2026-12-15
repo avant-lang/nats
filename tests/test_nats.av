@@ -729,6 +729,24 @@ fn main {
       }
       nil
     })
+
+    t.test("connect rejects URLs containing CRLF, quotes, or control bytes", () {
+      bad_urls = [
+        "nats://tok\"\r\nPUB injected 2\r\nhi@127.0.0.1:${port}",
+        "nats://u:p\r\nPUB injected 2\r\nhi@127.0.0.1:${port}",
+        "nats://u:p\nPUB injected 2\nhi@127.0.0.1:${port}",
+        "nats://u\"x:p@127.0.0.1:${port}"
+      ]
+      for bu in bad_urls {
+        if c = nats.connect(bu, 500) {
+          c.close()
+          t.check(false, "nats.connect must reject malformed URL")
+        } else e {
+          t.check(e.message().contains("invalid url"), "nats.connect rejects unsafe URL before dialing")
+        }
+      }
+      nil
+    })
   } else {
     t.check(false, "server failed to bind")
   }

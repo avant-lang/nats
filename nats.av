@@ -118,6 +118,15 @@ fn has_nul(s: String): Bool {
   false
 }
 
+fn url_has_unsafe(s: String): Bool {
+  for b in s.bytes {
+    if b <= 32 || b == 34 || b == 127 {
+      return true
+    }
+  }
+  false
+}
+
 pub class Client {
   nc: Ptr(Void)?
 
@@ -133,6 +142,9 @@ pub class Client {
   pub fn self.connect(url: String = "nats://127.0.0.1:4222", timeout_ms: Int = 5000): Client | NatsError {
     if has_nul(url) {
       return NatsError { msg: "invalid url: embedded NUL byte" }
+    }
+    if url_has_unsafe(url) {
+      return NatsError { msg: "invalid url: control character, whitespace, or quote" }
     }
     if c = NatsC.avant_nats_connect(url, timeout_ms) {
       return Client.new(c)
