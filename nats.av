@@ -1,24 +1,28 @@
 // NATS client for Avant backed by nats.c (libnats).
 // Uses synchronous subscriptions + `blocking` FFI calls so subscriptions
 // compose naturally with Avant `spawn` tasks without foreign-thread callbacks.
+// `Client` is a thread-safe `const class` that can be shared across `spawn` tasks.
 
 import std.gc
 
 lib NatsC {
-  fun blocking avant_nats_connect(url: String, timeout_ms: Int): Ptr(Void)?
+  fun blocking avant_nats_connect(url: String, timeout_ms: Int): Int
   fun avant_nats_last_err: Ptr(UInt8)
-  fun blocking avant_nats_close(nc: Ptr(Void))
-  fun blocking avant_nats_publish(nc: Ptr(Void), subject: String, data: String, len: Int): Int32
-  fun blocking avant_nats_publish_request(nc: Ptr(Void), subject: String, reply: String, data: String, len: Int): Int32
-  fun blocking avant_nats_request(nc: Ptr(Void), subject: String, data: String, len: Int, timeout_ms: Int): Ptr(Void)?
-  fun blocking avant_nats_subscribe(nc: Ptr(Void), subject: String): Ptr(Void)?
-  fun blocking avant_nats_queue_subscribe(nc: Ptr(Void), subject: String, queue: String): Ptr(Void)?
+  fun avant_nats_last_is_timeout: Int32
+  fun blocking avant_nats_is_closed(id: Int): Int32
+  fun blocking avant_nats_close(id: Int)
+  fun blocking avant_nats_drain(id: Int, timeout_ms: Int): Int32
+  fun blocking avant_nats_publish(id: Int, subject: String, data: String, len: Int): Int32
+  fun blocking avant_nats_publish_request(id: Int, subject: String, reply: String, data: String, len: Int): Int32
+  fun blocking avant_nats_request(id: Int, subject: String, data: String, len: Int, timeout_ms: Int): Ptr(Void)?
+  fun blocking avant_nats_subscribe(id: Int, subject: String): Ptr(Void)?
+  fun blocking avant_nats_queue_subscribe(id: Int, subject: String, queue: String): Ptr(Void)?
   fun avant_nats_next_msg_nowait_status(sub: Ptr(Void)): Ptr(Void)?
   fun avant_nats_is_timeout_sentinel(p: Ptr(Void)): Int32
   fun blocking avant_nats_next_msg(sub: Ptr(Void), timeout_ms: Int): Ptr(Void)?
   fun blocking avant_nats_unsubscribe(sub: Ptr(Void)): Int32
   fun blocking avant_nats_sub_destroy(sub: Ptr(Void))
-  fun blocking avant_nats_flush(nc: Ptr(Void), timeout_ms: Int): Int32
+  fun blocking avant_nats_flush(id: Int, timeout_ms: Int): Int32
   fun avant_nats_msg_subject(m: Ptr(Void)): Ptr(UInt8)
   fun avant_nats_msg_reply(m: Ptr(Void)): Ptr(UInt8)?
   fun avant_nats_msg_data(m: Ptr(Void)): Ptr(UInt8)
@@ -28,9 +32,21 @@ lib NatsC {
 
 pub struct NatsError: Error {
   pub msg: String
+  pub timed_out: Bool = false
 
   pub fn message: String {
     self.msg
+  }
+
+  pub fn is_timeout: Bool {
+    self.timed_out
+  }
+}
+
+fn last_nats_error: NatsError {
+  NatsError {
+    msg: String.from_c(NatsC.avant_nats_last_err()),
+    timed_out: NatsC.avant_nats_last_is_timeout().to_i() != 0,
   }
 }
 
@@ -83,20 +99,23 @@ pub class Subscription {
         defer NatsC.avant_nats_msg_destroy(m)
         return decode_msg(m)
       }
+      if timeout_ms == 0 {
+        return NatsError { msg: "Timeout", timed_out: true }
+      }
     } else {
-      return NatsError { msg: String.from_c(NatsC.avant_nats_last_err()) }
+      return last_nats_error()
     }
     if m = NatsC.avant_nats_next_msg(s, timeout_ms) {
       defer NatsC.avant_nats_msg_destroy(m)
       return decode_msg(m)
     }
-    NatsError { msg: String.from_c(NatsC.avant_nats_last_err()) }
+    last_nats_error()
   }
 
   pub fn unsubscribe: Void | NatsError {
     s = self.sub ?? return NatsError { msg: "subscription closed" }
     if NatsC.avant_nats_unsubscribe(s) != 0 {
-      return NatsError { msg: String.from_c(NatsC.avant_nats_last_err()) }
+      return last_nats_error()
     }
   }
 
@@ -120,22 +139,20 @@ fn has_nul(s: String): Bool {
 
 fn url_has_unsafe(s: String): Bool {
   for b in s.bytes {
-    if b <= 32 || b == 34 || b == 127 {
+    if b <= 32 || b == 34 || b == 92 || b == 127 {
       return true
     }
   }
   false
 }
 
-pub class Client {
-  nc: Ptr(Void)?
+pub const class Client {
+  id: Int
 
-  fn initialize(self.nc) {
-    raw = self.nc
+  fn initialize(self.id) {
+    cid = self.id
     gc.finalize(self, () {
-      if c = raw {
-        NatsC.avant_nats_close(c)
-      }
+      NatsC.avant_nats_close(cid)
     })
   }
 
@@ -144,84 +161,83 @@ pub class Client {
       return NatsError { msg: "invalid url: embedded NUL byte" }
     }
     if url_has_unsafe(url) {
-      return NatsError { msg: "invalid url: control character, whitespace, or quote" }
+      return NatsError { msg: "invalid url: control character, whitespace, quote, or backslash" }
     }
-    if c = NatsC.avant_nats_connect(url, timeout_ms) {
-      return Client.new(c)
+    cid = NatsC.avant_nats_connect(url, timeout_ms)
+    if cid > 0 {
+      return Client.new(cid)
     }
-    NatsError { msg: String.from_c(NatsC.avant_nats_last_err()) }
+    last_nats_error()
   }
 
   pub fn is_closed: Bool {
-    self.nc.is_nil()
+    NatsC.avant_nats_is_closed(self.id).to_i() != 0
   }
 
   pub fn close {
     gc.unfinalize(self)
-    if c = self.nc {
-      self.nc = nil
-      NatsC.avant_nats_close(c)
+    NatsC.avant_nats_close(self.id)
+  }
+
+  pub fn drain(timeout_ms: Int = 5000): Void | NatsError {
+    if NatsC.avant_nats_drain(self.id, timeout_ms) != 0 {
+      return last_nats_error()
     }
+    gc.unfinalize(self)
   }
 
   pub fn publish(subject: String, payload: String): Void | NatsError {
-    c = self.nc ?? return NatsError { msg: "connection closed" }
     if has_nul(subject) {
       return NatsError { msg: "invalid subject: embedded NUL byte" }
     }
-    if NatsC.avant_nats_publish(c, subject, payload, payload.size) != 0 {
-      return NatsError { msg: String.from_c(NatsC.avant_nats_last_err()) }
+    if NatsC.avant_nats_publish(self.id, subject, payload, payload.size) != 0 {
+      return last_nats_error()
     }
   }
 
   pub fn publish_request(subject: String, reply: String, payload: String): Void | NatsError {
-    c = self.nc ?? return NatsError { msg: "connection closed" }
     if has_nul(subject) || has_nul(reply) {
       return NatsError { msg: "invalid subject or reply: embedded NUL byte" }
     }
-    if NatsC.avant_nats_publish_request(c, subject, reply, payload, payload.size) != 0 {
-      return NatsError { msg: String.from_c(NatsC.avant_nats_last_err()) }
+    if NatsC.avant_nats_publish_request(self.id, subject, reply, payload, payload.size) != 0 {
+      return last_nats_error()
     }
   }
 
   pub fn request(subject: String, payload: String, timeout_ms: Int = 5000): Message | NatsError {
-    c = self.nc ?? return NatsError { msg: "connection closed" }
     if has_nul(subject) {
       return NatsError { msg: "invalid subject: embedded NUL byte" }
     }
-    if m = NatsC.avant_nats_request(c, subject, payload, payload.size, timeout_ms) {
+    if m = NatsC.avant_nats_request(self.id, subject, payload, payload.size, timeout_ms) {
       defer NatsC.avant_nats_msg_destroy(m)
       return decode_msg(m)
     }
-    NatsError { msg: String.from_c(NatsC.avant_nats_last_err()) }
+    last_nats_error()
   }
 
   pub fn subscribe(subject: String): Subscription | NatsError {
-    c = self.nc ?? return NatsError { msg: "connection closed" }
     if has_nul(subject) {
       return NatsError { msg: "invalid subject: embedded NUL byte" }
     }
-    if s = NatsC.avant_nats_subscribe(c, subject) {
+    if s = NatsC.avant_nats_subscribe(self.id, subject) {
       return Subscription.new(s, self)
     }
-    NatsError { msg: String.from_c(NatsC.avant_nats_last_err()) }
+    last_nats_error()
   }
 
   pub fn queue_subscribe(subject: String, queue: String): Subscription | NatsError {
-    c = self.nc ?? return NatsError { msg: "connection closed" }
     if has_nul(subject) || has_nul(queue) {
       return NatsError { msg: "invalid subject or queue: embedded NUL byte" }
     }
-    if s = NatsC.avant_nats_queue_subscribe(c, subject, queue) {
+    if s = NatsC.avant_nats_queue_subscribe(self.id, subject, queue) {
       return Subscription.new(s, self)
     }
-    NatsError { msg: String.from_c(NatsC.avant_nats_last_err()) }
+    last_nats_error()
   }
 
   pub fn flush(timeout_ms: Int = 5000): Void | NatsError {
-    c = self.nc ?? return NatsError { msg: "connection closed" }
-    if NatsC.avant_nats_flush(c, timeout_ms) != 0 {
-      return NatsError { msg: String.from_c(NatsC.avant_nats_last_err()) }
+    if NatsC.avant_nats_flush(self.id, timeout_ms) != 0 {
+      return last_nats_error()
     }
   }
 }

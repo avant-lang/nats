@@ -1,0 +1,115 @@
+// Live integration test against a real nats-server.
+// Run with: NATS_URL=nats://127.0.0.1:24222 avant run tests/live_nats.av
+import std.process
+import std.sync
+import std.testing
+import nats
+
+fn main {
+  url = process.env("NATS_URL") ?? "nats://127.0.0.1:4222"
+  t = testing.Test.new()
+
+  t.test("Pub/Sub, wildcards, binary NUL, queue group single-delivery, request-reply, drain", () {
+    c = nats.connect(url, 3000) else e {
+      t.check(false, "connect failed: ${e.message()}")
+      return nil
+    }
+
+    // Wildcard * and >
+    sub_star = c.subscribe("avant.live.*") else e {
+      t.check(false, e.message())
+      return nil
+    }
+    defer sub_star.close()
+    sub_gt = c.subscribe("avant.deep.>") else e {
+      t.check(false, e.message())
+      return nil
+    }
+    defer sub_gt.close()
+    _ = c.flush(2000)
+
+    _ = c.publish("avant.live.one", "a\u{0}b\u{0}c")
+    _ = c.publish("avant.deep.x.y.z", "deep-payload")
+    _ = c.flush(2000)
+
+    if m1 = sub_star.next_msg(2000) {
+      t.check(m1.subject == "avant.live.one" && m1.data.size == 5 && m1.data[1] == 0, "live wildcard * + binary NUL")
+    } else e {
+      t.check(false, e.message())
+    }
+    if m2 = sub_gt.next_msg(2000) {
+      t.check(m2.subject == "avant.deep.x.y.z" && m2.data == "deep-payload", "live wildcard >")
+    } else e {
+      t.check(false, e.message())
+    }
+
+    // True queue group single-delivery across 2 subscribers on real nats-server
+    q1 = c.queue_subscribe("avant.q.work", "workers") else e {
+      t.check(false, e.message())
+      return nil
+    }
+    defer q1.close()
+    q2 = c.queue_subscribe("avant.q.work", "workers") else e {
+      t.check(false, e.message())
+      return nil
+    }
+    defer q2.close()
+    _ = c.flush(2000)
+
+    for i in 0..20 {
+      _ = c.publish("avant.q.work", "job-${i}")
+    }
+    _ = c.flush(2000)
+
+    got = 0
+    while true {
+      if _ = q1.next_msg(50) {
+        got += 1
+      } else _ {
+        break
+      }
+    }
+    while true {
+      if _ = q2.next_msg(50) {
+        got += 1
+      } else _ {
+        break
+      }
+    }
+    t.check(got == 20, "live queue group delivered exactly 20 messages total across 2 workers")
+
+    // Request/reply with responder running in another spawn task sharing the same const Client
+    ready = sync.Channel(Bool).new(1)
+    responder = spawn {
+      if rsub = c.subscribe("avant.live.echo") {
+        defer rsub.close()
+        _ = c.flush(2000)
+        _ = ready.send(true)
+        if req = rsub.next_msg(2000) {
+          _ = c.publish(req.reply, "pong:${req.data}")
+          _ = c.flush(2000)
+        }
+      } else _ {
+        _ = ready.send(false)
+      }
+      0
+    }
+    _ = ready.recv()
+    if rep = c.request("avant.live.echo", "ping", 2000) {
+      t.check(rep.data == "pong:ping", "live request/reply across shared const Client")
+    } else e {
+      t.check(false, e.message())
+    }
+    _ = responder.join()
+
+    // Graceful drain
+    c.drain(2000) else e {
+      t.check(false, e.message())
+      return nil
+    }
+    t.check(c.is_closed(), "live client closed after drain")
+    nil
+  })
+
+  t.finish()
+}

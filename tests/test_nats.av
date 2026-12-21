@@ -6,24 +6,21 @@ import std.testing
 import std.time
 
 lib TestNatsC {
-  struct Conn {
-    _unused: Int32
-  }
   struct Sub {
     _unused: Int32
   }
 
-  fun blocking avant_nats_connect(url: String, timeout_ms: Int): Ptr(Void)?
+  fun blocking avant_nats_connect(url: String, timeout_ms: Int): Int
   fun avant_nats_last_err: Ptr(UInt8)
-  fun blocking avant_nats_close(nc: Ptr(Void))
-  fun blocking avant_nats_request(nc: Ptr(Void), subject: String, data: String, len: Int, timeout_ms: Int): Ptr(Void)?
-  fun blocking avant_nats_subscribe(nc: Ptr(Void), subject: String): Ptr(Void)?
+  fun blocking avant_nats_close(id: Int)
+  fun blocking avant_nats_request(id: Int, subject: String, data: String, len: Int, timeout_ms: Int): Ptr(Void)?
+  fun blocking avant_nats_subscribe(id: Int, subject: String): Ptr(Void)?
   fun avant_nats_next_msg_nowait_status(sub: Ptr(Void)): Ptr(Void)?
   fun avant_nats_is_timeout_sentinel(p: Ptr(Void)): Int32
   fun blocking avant_nats_next_msg(sub: Ptr(Void), timeout_ms: Int): Ptr(Void)?
   fun blocking avant_nats_unsubscribe(sub: Ptr(Void)): Int32
   fun blocking avant_nats_sub_destroy(sub: Ptr(Void))
-  fun blocking avant_nats_flush(nc: Ptr(Void), timeout_ms: Int): Int32
+  fun blocking avant_nats_flush(id: Int, timeout_ms: Int): Int32
   fun avant_nats_msg_destroy(m: Ptr(Void))
 }
 
@@ -559,10 +556,10 @@ fn main {
 
     // Concurrent close while blocked in next_msg and request
     t.test("concurrent close during blocked next_msg and request", () {
-      if raw_nc = TestNatsC.avant_nats_connect(url, 2000) {
+      raw_nc = TestNatsC.avant_nats_connect(url, 2000)
+      if raw_nc > 0 {
         if raw_sh = TestNatsC.avant_nats_subscribe(raw_nc, "concurrent.close") {
           _ = TestNatsC.avant_nats_flush(raw_nc, 2000)
-          nc_ptr = raw_nc.as(Conn)
           sh_ptr = raw_sh.as(Sub)
           sub_task = spawn {
             if m = TestNatsC.avant_nats_next_msg(sh_ptr, 5000) {
@@ -573,7 +570,7 @@ fn main {
             }
           }
           req_task = spawn {
-            if m = TestNatsC.avant_nats_request(nc_ptr, "rpc.nobody", "x", 1, 5000) {
+            if m = TestNatsC.avant_nats_request(raw_nc, "rpc.nobody", "x", 1, 5000) {
               TestNatsC.avant_nats_msg_destroy(m)
               "unexpected-reply"
             } else {
@@ -675,7 +672,8 @@ fn main {
       }
 
       // Direct shim fast-path check: timeout sentinel on empty active sub vs nil + last_err on unsubscribed sub
-      if raw_nc = TestNatsC.avant_nats_connect(url, 2000) {
+      raw_nc = TestNatsC.avant_nats_connect(url, 2000)
+      if raw_nc > 0 {
         if raw_sh = TestNatsC.avant_nats_subscribe(raw_nc, "nowait.sentinel") {
           _ = TestNatsC.avant_nats_flush(raw_nc, 2000)
           if p = TestNatsC.avant_nats_next_msg_nowait_status(raw_sh) {
@@ -735,7 +733,8 @@ fn main {
         "nats://tok\"\r\nPUB injected 2\r\nhi@127.0.0.1:${port}",
         "nats://u:p\r\nPUB injected 2\r\nhi@127.0.0.1:${port}",
         "nats://u:p\nPUB injected 2\nhi@127.0.0.1:${port}",
-        "nats://u\"x:p@127.0.0.1:${port}"
+        "nats://u\"x:p@127.0.0.1:${port}",
+        "nats://u\\x:p@127.0.0.1:${port}"
       ]
       for bu in bad_urls {
         if c = nats.connect(bu, 500) {
@@ -744,6 +743,89 @@ fn main {
         } else e {
           t.check(e.message().contains("invalid url"), "nats.connect rejects unsafe URL before dialing")
         }
+      }
+      nil
+    })
+
+    t.test("const class Client shared across spawn tasks, drain, is_timeout, binary NUL, blocking next_msg, and Sub GC finalizer", () {
+      if c = nats.connect(url, 2000) {
+        // Share Client directly across 4 concurrent spawn tasks
+        tasks: Array(JoinHandle(Bool)) = []
+        for i in 0..4 {
+          idx = i
+          tasks.push(spawn {
+            ok = true
+            for _j in 0..10 {
+              _ = _j
+              if !is_ok(c.publish("shared.${idx}", "payload-${idx}")) {
+                ok = false
+              }
+            }
+            if !is_ok(c.flush(2000)) {
+              ok = false
+            }
+            ok
+          })
+        }
+        all_ok = true
+        for task in tasks {
+          if !(task.join() ?? false) {
+            all_ok = false
+          }
+        }
+        t.check(all_ok, "Client shared across 4 spawn tasks cleanly")
+
+        // Binary NUL payload + blocking next_msg receive (message arrives after next_msg starts waiting)
+        if sub = c.subscribe("bin.delayed") {
+          defer sub.close()
+          _ = c.flush(2000)
+          // Timeout returns is_timeout() == true (both 0ms nowait and positive timeout)
+          if _ = sub.next_msg(0) {
+            t.check(false, "expected 0ms timeout on empty sub")
+          } else e {
+            t.check(e.is_timeout(), "next_msg(0) timeout sets is_timeout() == true")
+          }
+          if _ = sub.next_msg(30) {
+            t.check(false, "expected timeout on empty sub")
+          } else e {
+            t.check(e.is_timeout(), "next_msg timeout sets is_timeout() == true")
+          }
+          // Non-timeout error returns is_timeout() == false
+          if _ = sub.next_msg(-1) {
+            t.check(false, "expected invalid arg")
+          } else e {
+            t.check(!e.is_timeout(), "invalid arg sets is_timeout() == false")
+          }
+          sender = spawn {
+            time.sleep_ms(40)
+            _ = c.publish("bin.delayed", "a\u{0}b\u{0}c")
+            _ = c.flush(2000)
+            0
+          }
+          if msg = sub.next_msg(2000) {
+            t.check(msg.data.size == 5 && msg.data[1] == 0 && msg.data[3] == 0, "blocking next_msg received binary NUL payload")
+          } else e {
+            t.check(false, e.message())
+          }
+          _ = sender.join()
+        } else e {
+          t.check(false, e.message())
+        }
+
+        // Unclosed Subscription cleaned up by GC finalizer
+        if _ = c.subscribe("gc.sub.cleanup") {
+          _ = c.flush(2000)
+        }
+        gc.collect()
+        gc.collect()
+
+        // Drain: negative timeout rejected, then real drain succeeds and closes client
+        t.check(!is_ok(c.drain(-1)), "drain rejects negative timeout")
+        t.check(is_ok(c.drain(2000)), "drain succeeds")
+        t.check(c.is_closed(), "client is_closed after drain")
+        t.check(!is_ok(c.drain(2000)), "second drain returns error")
+      } else e {
+        t.check(false, e.message())
       }
       nil
     })

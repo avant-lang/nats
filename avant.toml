@@ -8,4 +8,4 @@ pkg = ["libnats"]
 
 [coverage]
 include = ["."]
-exclude = ["tests"]
+exclude = ["tests", "bench"]

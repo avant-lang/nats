@@ -1,0 +1,40 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    services:
+      nats:
+        image: nats:2-alpine
+        ports:
+          - 4222:4222
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install libnats
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libnats-dev pkg-config
+
+      - name: Install Avant
+        run: |
+          mkdir -p "$HOME/.avant"
+          curl -fsSL https://github.com/avant-lang/avant/releases/latest/download/avant-linux-x86_64.tar.gz \
+            | tar -xz -C "$HOME/.avant" --strip-components=1
+          echo "$HOME/.avant/bin" >> "$GITHUB_PATH"
+
+      - name: Format check
+        run: avant format --check nats.av tests/ bench/
+
+      - name: Unit tests with coverage
+        run: avant test --coverage
+
+      - name: Live NATS 2 integration tests
+        env:
+          NATS_URL: nats://127.0.0.1:4222
+        run: avant run tests/live_nats.av

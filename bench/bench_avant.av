@@ -1,0 +1,130 @@
+// Benchmark for avant-nats against a live nats-server.
+import std.fs
+import std.process
+import std.sync
+import nats
+
+fn read_vmhwm_kib: Int {
+  txt = fs.read("/proc/self/status") ?? ""
+  for line in txt.split("\n") {
+    if line.starts_with("VmHWM:") {
+      for p in line.split(" ") {
+        t = p.strip()
+        if v = t.to_i() {
+          return v
+        }
+      }
+    }
+  }
+  0
+}
+
+fn main {
+  url = process.env("NATS_URL") ?? "nats://127.0.0.1:4222"
+  n_pub = (process.env("BENCH_PUB") ?? "200000").to_i() ?? 200000
+  n_pubsub = (process.env("BENCH_PUBSUB") ?? "50000").to_i() ?? 50000
+  n_req = (process.env("BENCH_REQ") ?? "5000").to_i() ?? 5000
+  n_mt = (process.env("BENCH_MT") ?? "50000").to_i() ?? 50000
+
+  c = nats.connect(url, 5000) else e {
+    print("connect failed: ${e.message()}\n")
+    return
+  }
+  defer c.close()
+
+  payload = "0123456789abcdef0123456789abcdef"
+
+  // Warmup
+  for _w in 0..1000 {
+    _ = _w
+    _ = c.publish("bench.warm", payload)
+  }
+  _ = c.flush(5000)
+
+  // 1. Single-thread fire-and-forget publish + flush
+  t0 = now_ms()
+  for _i in 0..n_pub {
+    _ = _i
+    _ = c.publish("bench.pub", payload)
+  }
+  _ = c.flush(5000)
+  dt_pub = (now_ms() - t0).to_f() / 1000.0
+  ops_pub = (n_pub.to_f() / dt_pub).to_i()
+
+  // 2. Pub/Sub throughput (publish N + receive N)
+  sub = c.subscribe("bench.ps") else e {
+    print("sub failed: ${e.message()}\n")
+    return
+  }
+  _ = c.flush(5000)
+  t1 = now_ms()
+  pub_task = spawn {
+    for _i in 0..n_pubsub {
+      _ = _i
+      _ = c.publish("bench.ps", payload)
+    }
+    _ = c.flush(5000)
+    0
+  }
+  for _i in 0..n_pubsub {
+    _ = _i
+    _ = sub.next_msg(5000)
+  }
+  _ = pub_task.join()
+  dt_ps = (now_ms() - t1).to_f() / 1000.0
+  ops_ps = (n_pubsub.to_f() / dt_ps).to_i()
+  sub.close()
+
+  // 3. Request/Reply RTT
+  ready = sync.Channel(Bool).new(1)
+  resp_task = spawn {
+    if rsub = c.subscribe("bench.rr") {
+      defer rsub.close()
+      _ = c.flush(5000)
+      _ = ready.send(true)
+      for _i in 0..n_req {
+        _ = _i
+        if req = rsub.next_msg(5000) {
+          _ = c.publish(req.reply, payload)
+        }
+      }
+    } else _ {
+      _ = ready.send(false)
+    }
+    0
+  }
+  _ = ready.recv()
+  t2 = now_ms()
+  for _i in 0..n_req {
+    _ = _i
+    _ = c.request("bench.rr", payload, 5000)
+  }
+  dt_rr = (now_ms() - t2).to_f() / 1000.0
+  ops_rr = (n_req.to_f() / dt_rr).to_i()
+  _ = resp_task.join()
+
+  // 4. 8-thread concurrent publish on shared const Client
+  t3 = now_ms()
+  tasks: Array(JoinHandle(Int)) = []
+  for tid in 0..8 {
+    id = tid
+    tasks.push(spawn {
+      subj = "bench.mt.${id}"
+      for _i in 0..n_mt {
+        _ = _i
+        _ = c.publish(subj, payload)
+      }
+      n_mt
+    })
+  }
+  total_mt = 0
+  for task in tasks {
+    total_mt += task.join() ?? 0
+  }
+  _ = c.flush(5000)
+  dt_mt = (now_ms() - t3).to_f() / 1000.0
+  ops_mt = (total_mt.to_f() / dt_mt).to_i()
+
+  rss = read_vmhwm_kib()
+  print("AVANT pub=${ops_pub} pubsub=${ops_ps} req_reply=${ops_rr} mt8_pub=${ops_mt} rss_kib=${rss}\n")
+}
