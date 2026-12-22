@@ -2,17 +2,33 @@ name: CI
 
 on:
   push:
-    branches: [main]
+    branches: [master]
   pull_request:
+    branches: [master]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.ref != 'refs/heads/master' }}
 
 jobs:
   test:
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
       - name: Start NATS 2 with JetStream
-        run: docker run -d --rm --name nats-ci -p 4222:4222 nats:2-alpine -js
+        run: |
+          docker run -d --rm --name nats-ci -p 127.0.0.1:4222:4222 nats:2-alpine -js
+          for _ in $(seq 1 30); do
+            if (echo > /dev/tcp/127.0.0.1/4222) 2>/dev/null; then
+              break
+            fi
+            sleep 1
+          done
 
       - name: Install libnats
         run: |
@@ -36,3 +52,7 @@ jobs:
         env:
           NATS_URL: nats://127.0.0.1:4222
         run: avant run tests/live_nats.av
+
+      - name: Stop NATS container
+        if: always()
+        run: docker rm -f nats-ci || true
