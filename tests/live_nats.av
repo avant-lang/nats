@@ -111,5 +111,193 @@ fn main {
     nil
   })
 
+  t.test("JetStream streams, Bytes publish, push/pull consumers, ack/nak, and KV bucket", () {
+    c = nats.connect(url, 3000) else e {
+      t.check(false, "js connect failed: ${e.message()}")
+      return nil
+    }
+    defer c.close()
+
+    js = c.jetstream(3000) else e {
+      t.check(false, "jetstream failed: ${e.message()}")
+      return nil
+    }
+    defer js.close()
+
+    // Clean any leftover stream/bucket from a previous run
+    _ = js.delete_stream("AVANT_TEST_STREAM")
+    _ = js.delete_kv("AVANT_TEST_KV")
+
+    si = js.add_stream("AVANT_TEST_STREAM", ["avant.js.>"], max_msgs: 1000, storage_memory: true) else e {
+      t.check(false, "add_stream failed: ${e.message()}")
+      return nil
+    }
+    t.check(si.name == "AVANT_TEST_STREAM" && si.msgs == 0, "live JetStream add_stream")
+
+    // Publish String and binary Bytes concurrently across spawn tasks sharing const JetStream
+    raw_buf = Buf.new(4)
+    raw_buf.push_byte(0)
+    raw_buf.push_byte(255)
+    raw_buf.push_byte(1)
+    raw_buf.push_byte(42)
+    bin_payload = raw_buf.to_bytes()
+
+    pa1 = js.publish("avant.js.orders", "order-1") else e {
+      t.check(false, "js.publish failed: ${e.message()}")
+      return nil
+    }
+    t.check(pa1.stream == "AVANT_TEST_STREAM" && pa1.sequence == 1 && !pa1.duplicate, "live js.publish ack")
+
+    pa_task = spawn {
+      if pa = js.publish_bytes("avant.js.orders", bin_payload) { pa.sequence } else _ { 0 }
+    }
+    t.check((pa_task.join() ?? 0) == 2, "live js.publish_bytes from spawn task")
+
+    si2 = js.stream_info("AVANT_TEST_STREAM") else e {
+      t.check(false, "stream_info failed: ${e.message()}")
+      return nil
+    }
+    t.check(si2.msgs == 2 && si2.last_seq == 2, "live stream_info reflects 2 messages")
+
+    // Pull consumer: fetch batch of 2, nak first (redelivered), ack_sync both
+    psub = js.pull_subscribe("avant.js.orders", "avant_pull_worker") else e {
+      t.check(false, "pull_subscribe failed: ${e.message()}")
+      return nil
+    }
+    defer psub.close()
+
+    msgs = psub.fetch(2, 2000) else e {
+      t.check(false, "fetch failed: ${e.message()}")
+      return nil
+    }
+    t.check(msgs.size == 2, "live pull fetch returned 2 messages")
+    if msgs.size == 2 {
+      m0 = msgs[0]
+      m1 = msgs[1]
+      t.check(m0.data == "order-1", "pull msg 0 data")
+      b1 = m1.data_bytes()
+      t.check(b1.size == 4 && b1[0] == 0 && b1[1] == 255 && b1[3] == 42, "pull msg 1 raw bytes")
+      m0.nak() else e {
+        t.check(false, "nak failed: ${e.message()}")
+        return nil
+      }
+      m1.ack_sync() else e {
+        t.check(false, "ack_sync failed: ${e.message()}")
+        return nil
+      }
+      m0.close()
+      m1.close()
+      // Redelivered m0
+      redel = psub.fetch(1, 2000) else e {
+        t.check(false, "redeliver fetch failed: ${e.message()}")
+        return nil
+      }
+      t.check(redel.size == 1 && redel[0].data == "order-1", "nak triggered redelivery")
+      if redel.size == 1 {
+        redel[0].ack_sync() else e {
+          t.check(false, "redel ack_sync failed: ${e.message()}")
+          return nil
+        }
+        redel[0].close()
+      }
+    }
+
+    // Push consumer: close JsSubscription BEFORE acking JsMessage (regression test for sub refcount lifetime)
+    push_sub = js.subscribe("avant.js.orders", durable: "avant_push_worker") else e {
+      t.check(false, "js.subscribe failed: ${e.message()}")
+      return nil
+    }
+    pm = push_sub.next_msg(2000) else e {
+      t.check(false, "push next_msg failed: ${e.message()}")
+      return nil
+    }
+    push_sub.close()
+    t.check(pm.data == "order-1", "live push consumer received message")
+    pm.ack() else e {
+      t.check(false, "push ack after sub.close failed: ${e.message()}")
+      return nil
+    }
+    pm.close()
+
+    // Purge & delete stream
+    js.purge_stream("AVANT_TEST_STREAM") else e {
+      t.check(false, "purge failed: ${e.message()}")
+      return nil
+    }
+    si3 = js.stream_info("AVANT_TEST_STREAM") else e {
+      t.check(false, "stream_info after purge: ${e.message()}")
+      return nil
+    }
+    t.check(si3.msgs == 0, "purge_stream emptied stream")
+    js.delete_stream("AVANT_TEST_STREAM") else e {
+      t.check(false, "delete_stream failed: ${e.message()}")
+      return nil
+    }
+
+    // JetStream KV bucket (thread-safe const class KvStore)
+    kv = js.create_kv("AVANT_TEST_KV", history: 3) else e {
+      t.check(false, "create_kv failed: ${e.message()}")
+      return nil
+    }
+    defer kv.close()
+
+    rev1 = kv.put("greeting", "hello") else e {
+      t.check(false, "kv.put failed: ${e.message()}")
+      return nil
+    }
+    t.check(rev1 >= 1, "kv.put returned revision >= 1")
+
+    kv_task = spawn {
+      kv.put_bytes("bin", bin_payload) else _ { 0 }
+    }
+    t.check((kv_task.join() ?? 0) >= 2, "kv.put_bytes from spawn task")
+
+    opt1 = kv.get("greeting") else e {
+      t.check(false, "kv.get failed: ${e.message()}")
+      return nil
+    }
+    if e1 = opt1 {
+      t.check(e1.key == "greeting" && e1.value == "hello" && e1.revision == rev1, "kv.get hit")
+    } else {
+      t.check(false, "kv.get unexpectedly nil")
+    }
+    opt2 = kv.get("bin") else e {
+      t.check(false, "kv.get bin failed: ${e.message()}")
+      return nil
+    }
+    if e2 = opt2 {
+      vb = e2.value_bytes()
+      t.check(vb.size == 4 && vb[0] == 0 && vb[1] == 255 && vb[3] == 42, "kv.get binary bytes")
+    } else {
+      t.check(false, "kv.get bin unexpectedly nil")
+    }
+
+    kv.delete("greeting") else e {
+      t.check(false, "kv.delete failed: ${e.message()}")
+      return nil
+    }
+    opt3 = kv.get("greeting") else e {
+      t.check(false, "kv.get after delete errored: ${e.message()}")
+      return nil
+    }
+    if _ = opt3 {
+      t.check(false, "kv.get after delete should be nil")
+    } else {
+      t.check(true, "kv.get returns nil after delete")
+    }
+
+    // Reopen existing bucket via js.kv(...)
+    kv2 = js.kv("AVANT_TEST_KV") else e {
+      t.check(false, "js.kv reopen failed: ${e.message()}")
+      return nil
+    }
+    kv2.close()
+    js.delete_kv("AVANT_TEST_KV") else e {
+      t.check(false, "delete_kv failed: ${e.message()}")
+      return nil
+    }
+    nil
+  })
+
   t.finish()
 }

@@ -829,6 +829,118 @@ fn main {
       }
       nil
     })
+
+    t.test("zero-copy Bytes payloads and JetStream offline validation", () {
+      if c = nats.connect(url, 2000) {
+        defer c.close()
+        sub = c.subscribe("bin.bytes.>") else e {
+          t.check(false, e.message())
+          return nil
+        }
+        defer sub.close()
+        _ = c.flush(2000)
+
+        raw_buf = Buf.new(6)
+        raw_buf.push_byte(0)
+        raw_buf.push_byte(1)
+        raw_buf.push_byte(255)
+        raw_buf.push_byte(0)
+        raw_buf.push_byte(42)
+        payload = raw_buf.to_bytes()
+
+        t.check(is_ok(c.publish_bytes("bin.bytes.one", payload)), "publish_bytes ok")
+        t.check(is_ok(c.publish_request_bytes("bin.bytes.req", "reply.box", payload)), "publish_request_bytes ok")
+        _ = c.flush(2000)
+
+        if m1 = sub.next_msg(2000) {
+          b1 = m1.data_bytes()
+          t.check(b1.size == 5 && b1[0] == 0 && b1[2] == 255 && b1[4] == 42, "publish_bytes roundtrip preserves raw bytes")
+        } else e {
+          t.check(false, e.message())
+        }
+        if m2 = sub.next_msg(2000) {
+          b2 = m2.data_bytes()
+          t.check(m2.reply == "reply.box" && b2.size == 5 && b2[2] == 255, "publish_request_bytes roundtrip")
+        } else e {
+          t.check(false, e.message())
+        }
+
+        // request_bytes roundtrip via mock echo (replies "echo:" + payload)
+        if rep = c.request_bytes("rpc.echo", payload, 2000) {
+          rb = rep.data_bytes()
+          t.check(rb.size == 10 && rb[5] == 0 && rb[7] == 255 && rb[9] == 42, "request_bytes roundtrip")
+        } else e {
+          t.check(false, e.message())
+        }
+
+        // NUL subject rejection for Bytes variants
+        t.check(!is_ok(c.publish_bytes("bad\u{0}s", payload)), "publish_bytes rejects NUL subject")
+        t.check(!is_ok(c.publish_request_bytes("bad\u{0}s", "r", payload)), "publish_request_bytes rejects NUL subject")
+        t.check(!is_ok(c.publish_request_bytes("ok", "bad\u{0}r", payload)), "publish_request_bytes rejects NUL reply")
+        if _ = c.request_bytes("bad\u{0}s", payload, 500) {
+          t.check(false, "request_bytes should reject NUL")
+        } else _ {
+          t.check(true, "request_bytes rejects NUL subject")
+        }
+
+        // JetStream handle creation & argument validation (offline)
+        if _ = c.jetstream(-1) {
+          t.check(false, "jetstream negative timeout")
+        } else _ {
+          t.check(true, "jetstream rejects negative timeout")
+        }
+        js = c.jetstream(500) else e {
+          t.check(false, e.message())
+          return nil
+        }
+        empty_subjs: Array(String) = []
+        if _ = js.add_stream("S", empty_subjs) {
+          t.check(false, "add_stream empty subjects")
+        } else _ {
+          t.check(true, "add_stream rejects empty subjects")
+        }
+        if _ = js.add_stream("bad\u{0}s", ["a.*"]) {
+          t.check(false, "add_stream NUL name")
+        } else _ {
+          t.check(true, "add_stream rejects NUL name")
+        }
+        if _ = js.add_stream("S", ["a.b\nc.d"]) {
+          t.check(false, "add_stream newline injection")
+        } else _ {
+          t.check(true, "add_stream rejects newline delimiter injection")
+        }
+        if _ = js.add_stream("S", ["a.*", ""]) {
+          t.check(false, "add_stream trailing empty subject")
+        } else _ {
+          t.check(true, "add_stream rejects empty subject")
+        }
+        if _ = js.add_stream("S", ["a.*"], max_msgs: -2) {
+          t.check(false, "add_stream max_msgs < -1")
+        } else _ {
+          t.check(true, "add_stream rejects max_msgs < -1")
+        }
+        if _ = js.create_kv("B", history: 0) {
+          t.check(false, "create_kv bad history")
+        } else _ {
+          t.check(true, "create_kv rejects history < 1")
+        }
+        if _ = js.create_kv("B", history: 1, max_bytes: -2) {
+          t.check(false, "create_kv max_bytes < -1")
+        } else _ {
+          t.check(true, "create_kv rejects max_bytes < -1")
+        }
+        js.close()
+        js.close()
+        if _ = js.stream_info("S") {
+          t.check(false, "closed js stream_info")
+        } else e {
+          t.check(e.message() == "connection closed", "closed JetStream reports connection closed")
+        }
+      } else e {
+        t.check(false, e.message())
+      }
+      nil
+    })
   } else {
     t.check(false, "server failed to bind")
   }

@@ -8,13 +8,11 @@ on:
 jobs:
   test:
     runs-on: ubuntu-latest
-    services:
-      nats:
-        image: nats:2-alpine
-        ports:
-          - 4222:4222
     steps:
       - uses: actions/checkout@v4
+
+      - name: Start NATS 2 with JetStream
+        run: docker run -d --rm --name nats-ci -p 4222:4222 nats:2-alpine -js
 
       - name: Install libnats
         run: |
@@ -34,7 +32,7 @@ jobs:
       - name: Unit tests with coverage
         run: avant test --coverage
 
-      - name: Live NATS 2 integration tests
+      - name: Live NATS 2 + JetStream integration tests
         env:
           NATS_URL: nats://127.0.0.1:4222
         run: avant run tests/live_nats.av
