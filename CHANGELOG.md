@@ -1,5 +1,11 @@
 # avant-nats Changelog
 
+## 0.3.0 - 2026-12-24
+
+### Changed
+
+* **Upstream `nats.c v3.15.0` CI & docs (`.github/workflows/ci.yml`, `README.md`):** replaced OS `libnats-dev` (`3.12.0`) in CI with a cached, SHA-256 verified build of upstream `nats-io/nats.c` `v3.15.0` with TLS hostname verification and compiler hardening enabled, documented upstream `nats.c` installation in `README.md`, and fixed the repository URL to `https://github.com/avant-lang/nats.git`.
+
 ## 0.2.0 - 2026-12-22
 
 ### Added

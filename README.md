@@ -43,11 +43,25 @@ fn main {
 
 ## Installation
 
-Install `libnats` development headers (`libnats-dev` on Debian/Ubuntu, `cnats` on Homebrew) and add `avant-nats` to your `avant.toml`:
+Install `libnats` via your OS package manager (`libnats-dev` on Debian/Ubuntu, `cnats` on Homebrew) or build the latest upstream release directly from [`nats-io/nats.c`](https://github.com/nats-io/nats.c) (recommended for up-to-date security fixes and JetStream/KV hardening; CI builds and caches `nats.c v3.15.0` with TLS + compiler hardening enabled):
+
+```sh
+curl -fsSL https://github.com/nats-io/nats.c/archive/refs/tags/v3.15.0.tar.gz -o /tmp/nats-c.tar.gz
+tar -xzf /tmp/nats-c.tar.gz -C /tmp
+cmake -S /tmp/nats.c-3.15.0 -B /tmp/nats-c-build \
+  -DCMAKE_BUILD_TYPE=Release -DCMAKE_INSTALL_PREFIX=/usr/local/nats-c \
+  -DNATS_BUILD_WITH_TLS=ON -DNATS_BUILD_TLS_FORCE_HOST_VERIFY=ON \
+  -DNATS_BUILD_EXAMPLES=OFF -DNATS_BUILD_STREAMING=OFF -DNATS_COMPILER_HARDENING=ON -DBUILD_TESTING=OFF
+cmake --build /tmp/nats-c-build -j"$(nproc)" && sudo cmake --install /tmp/nats-c-build
+export PKG_CONFIG_PATH="/usr/local/nats-c/lib/pkgconfig:${PKG_CONFIG_PATH:-}"
+export LD_LIBRARY_PATH="/usr/local/nats-c/lib:${LD_LIBRARY_PATH:-}"
+```
+
+Then add `avant-nats` to your `avant.toml`:
 
 ```toml
 [dependencies]
-nats = { git = "https://github.com/avant-lang/avant-nats" }
+nats = { git = "https://github.com/avant-lang/nats.git" }
 ```
 
 Avant resolves `libnats` automatically via `pkg-config` and compiles `c/avant_nats_shim.c`.
