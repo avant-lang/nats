@@ -176,17 +176,17 @@ Call `c.drain(timeout_ms = 5000)` on server shutdown to finish flushing pending 
 
 ## Benchmarks
 
-Measured against local Docker `nats:2-alpine` with Avant v0.85.0 (`avant compile --release --cpu=native`) against a direct C client using the same system `libnats` (`cc -O3 -march=native`), median of 3 rounds (32-byte payload):
+Measured against local Docker `nats:2-alpine` with Avant v0.86.0 (`avant compile --release --cpu=native`) against a direct C client using the same system `libnats` (`cc -O3 -march=native`), median of 3 rounds (32-byte payload):
 
 | Workload | C (`libnats -O3`) | Avant (`--release`) | Avant / C |
 | --- | ---: | ---: | ---: |
-| Single-thread `publish` (msgs/s) | 2,407,082 | 2,531,645 | **1.05×** |
-| Pub/Sub throughput (msgs/s) | 737,363 | 806,451 | **1.09×** |
-| Request/Reply RTT (reqs/s) | 999 | 1,000 | **1.00×** |
-| 8-thread shared `publish` (msgs/s) | 1,036,277 | 892,857 | **0.86×** |
-| Peak RSS (`VmHWM`) | 7.9 MiB | 11.2 MiB | 1.4× |
+| Single-thread `publish` (msgs/s) | 2,434,833 | 2,500,000 | **1.03×** |
+| Pub/Sub throughput (msgs/s) | 808,588 | 819,672 | **1.01×** |
+| Request/Reply RTT (reqs/s) | 999 | 999 | **1.00×** |
+| 8-thread shared `publish` (msgs/s) | 989,499 | 968,523 | **0.98×** |
+| Peak RSS (`VmHWM`) | 8.0 MiB | 11.3 MiB | 1.4× |
 
-The remaining 8-thread shared publish delta reflects the per-call handle-table read lock and atomic refcount that guarantee memory-safe concurrent `close()` / `drain()` across tasks (which raw `nats.c` callers must synchronize manually).
+Lock-free atomic connection acquisition keeps multi-threaded `publish()` at ~0.98× of raw C while guaranteeing memory-safe concurrent `close()` and `drain()` across tasks (which raw `nats.c` callers must synchronize manually).
 
 Reproduce locally against any running `nats-server`:
 

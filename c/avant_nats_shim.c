@@ -44,8 +44,9 @@ static int64_t clamp_timeout_ms(int64_t ms) {
 
 typedef struct {
     natsConnection *nc;
-    _Atomic int refcount;
     _Atomic int closed;
+    _Atomic int struct_refs; /* held by Client (until GC finalize) + each Sub/Js; free(h) at 0 */
+    _Alignas(64) _Atomic int nc_refs; /* starts at 1 (open); natsConnection_Destroy(nc) at 0 */
 } AvantNatsConn;
 
 typedef struct {
@@ -56,102 +57,37 @@ typedef struct {
     int closed;
 } AvantNatsSub;
 
-typedef struct {
-    int64_t id;
-    AvantNatsConn *conn;
-} ConnSlot;
-
-static pthread_rwlock_t g_conns_rw = PTHREAD_RWLOCK_INITIALIZER;
-static ConnSlot *g_conns = NULL;
-static size_t g_conns_cap = 0;
-static int64_t g_next_conn_id = 1;
-
 static void conn_release(AvantNatsConn *h) {
     if (!h) return;
-    if (atomic_fetch_sub_explicit(&h->refcount, 1, memory_order_acq_rel) == 1) {
+    if (atomic_fetch_sub_explicit(&h->nc_refs, 1, memory_order_acq_rel) == 1) {
         natsConnection *nc = h->nc;
         h->nc = NULL;
         if (nc) natsConnection_Destroy(nc);
+    }
+}
+
+static void conn_release_struct(AvantNatsConn *h) {
+    if (!h) return;
+    if (atomic_fetch_sub_explicit(&h->struct_refs, 1, memory_order_acq_rel) == 1) {
         free(h);
     }
 }
 
-static int64_t conn_table_insert(AvantNatsConn *h) {
-    pthread_rwlock_wrlock(&g_conns_rw);
-    size_t slot = g_conns_cap;
-    for (size_t i = 0; i < g_conns_cap; i++) {
-        if (g_conns[i].id == 0) {
-            slot = i;
-            break;
-        }
-    }
-    if (slot == g_conns_cap) {
-        size_t new_cap = g_conns_cap ? g_conns_cap * 2 : 16;
-        ConnSlot *grown = (ConnSlot *)realloc(g_conns, new_cap * sizeof(ConnSlot));
-        if (!grown) {
-            pthread_rwlock_unlock(&g_conns_rw);
-            return 0;
-        }
-        memset(grown + g_conns_cap, 0, (new_cap - g_conns_cap) * sizeof(ConnSlot));
-        g_conns = grown;
-        slot = g_conns_cap;
-        g_conns_cap = new_cap;
-    }
-    int64_t id = 0;
-    for (;;) {
-        id = g_next_conn_id;
-        g_next_conn_id = (g_next_conn_id == INT64_MAX) ? 1 : (g_next_conn_id + 1);
-        int in_use = 0;
-        for (size_t i = 0; i < g_conns_cap; i++) {
-            if (g_conns[i].id == id) {
-                in_use = 1;
-                break;
-            }
-        }
-        if (!in_use) break;
-    }
-    g_conns[slot].id = id;
-    g_conns[slot].conn = h;
-    pthread_rwlock_unlock(&g_conns_rw);
-    return id;
-}
-
-static natsConnection *conn_acquire_by_id(int64_t id, AvantNatsConn **out_h) {
+static inline natsConnection *conn_acquire_by_id(int64_t id, AvantNatsConn **out_h) {
     *out_h = NULL;
-    if (id <= 0) return NULL;
-    pthread_rwlock_rdlock(&g_conns_rw);
-    AvantNatsConn *h = NULL;
-    for (size_t i = 0; i < g_conns_cap; i++) {
-        if (g_conns[i].id == id) {
-            h = g_conns[i].conn;
-            break;
+    if (id == 0) return NULL;
+    AvantNatsConn *h = (AvantNatsConn *)(uintptr_t)id;
+    if (atomic_load_explicit(&h->closed, memory_order_acquire)) return NULL;
+    int r = atomic_load_explicit(&h->nc_refs, memory_order_acquire);
+    while (r > 0) {
+        if (atomic_compare_exchange_weak_explicit(
+                &h->nc_refs, &r, r + 1,
+                memory_order_acq_rel, memory_order_acquire)) {
+            *out_h = h;
+            return h->nc;
         }
     }
-    if (!h || atomic_load_explicit(&h->closed, memory_order_acquire) || !h->nc) {
-        pthread_rwlock_unlock(&g_conns_rw);
-        return NULL;
-    }
-    atomic_fetch_add_explicit(&h->refcount, 1, memory_order_relaxed);
-    natsConnection *nc = h->nc;
-    pthread_rwlock_unlock(&g_conns_rw);
-    *out_h = h;
-    return nc;
-}
-
-static AvantNatsConn *conn_table_remove(int64_t id) {
-    if (id <= 0) return NULL;
-    pthread_rwlock_wrlock(&g_conns_rw);
-    AvantNatsConn *h = NULL;
-    for (size_t i = 0; i < g_conns_cap; i++) {
-        if (g_conns[i].id == id) {
-            h = g_conns[i].conn;
-            g_conns[i].id = 0;
-            g_conns[i].conn = NULL;
-            break;
-        }
-    }
-    pthread_rwlock_unlock(&g_conns_rw);
-    return h;
+    return NULL;
 }
 
 static natsSubscription *sub_acquire(AvantNatsSub *h) {
@@ -181,7 +117,10 @@ static void sub_release(AvantNatsSub *h) {
     pthread_mutex_unlock(&h->mu);
     if (destroy) {
         if (sub) natsSubscription_Destroy(sub);
-        if (conn) conn_release(conn);
+        if (conn) {
+            conn_release(conn);
+            conn_release_struct(conn);
+        }
         pthread_mutex_destroy(&h->mu);
         free(h);
     }
@@ -219,19 +158,12 @@ int64_t avant_nats_connect(const char *url, int64_t timeout_ms) {
         return 0;
     }
     h->nc = nc;
-    atomic_init(&h->refcount, 1);
     atomic_init(&h->closed, 0);
-    int64_t id = conn_table_insert(h);
-    if (id <= 0) {
-        natsConnection_Close(nc);
-        natsConnection_Destroy(nc);
-        free(h);
-        set_err(NATS_NO_MEMORY);
-        return 0;
-    }
+    atomic_init(&h->struct_refs, 1);
+    atomic_init(&h->nc_refs, 1);
     g_last_err[0] = '\0';
     g_last_is_timeout = 0;
-    return id;
+    return (int64_t)(uintptr_t)h;
 }
 
 int32_t avant_nats_is_closed(int64_t id) {
@@ -250,10 +182,9 @@ static int64_t mono_now_ms(void) {
 }
 
 void avant_nats_close(int64_t id) {
-    AvantNatsConn *h = conn_table_remove(id);
-    if (!h) return;
+    if (id == 0) return;
+    AvantNatsConn *h = (AvantNatsConn *)(uintptr_t)id;
     if (atomic_exchange_explicit(&h->closed, 1, memory_order_acq_rel)) {
-        conn_release(h);
         return;
     }
     natsConnection *nc = h->nc;
@@ -263,18 +194,24 @@ void avant_nats_close(int64_t id) {
     conn_release(h);
 }
 
+void avant_nats_finalize_client(int64_t id) {
+    if (id == 0) return;
+    AvantNatsConn *h = (AvantNatsConn *)(uintptr_t)id;
+    avant_nats_close(id);
+    conn_release_struct(h);
+}
+
 int32_t avant_nats_drain(int64_t id, int64_t timeout_ms) {
     if (timeout_ms < 0) {
         set_err(NATS_INVALID_ARG);
         return (int32_t)NATS_INVALID_ARG;
     }
-    AvantNatsConn *h = conn_table_remove(id);
-    if (!h) {
+    if (id == 0) {
         set_closed_err();
         return (int32_t)NATS_CONNECTION_CLOSED;
     }
+    AvantNatsConn *h = (AvantNatsConn *)(uintptr_t)id;
     if (atomic_exchange_explicit(&h->closed, 1, memory_order_acq_rel) || !h->nc) {
-        conn_release(h);
         set_closed_err();
         return (int32_t)NATS_CONNECTION_CLOSED;
     }
@@ -312,7 +249,7 @@ static int nats_token_ok(const char *s, int allow_wildcards) {
 }
 
 int32_t avant_nats_publish(int64_t id, const char *subject, const char *data, int64_t len) {
-    if (id <= 0 || !nats_token_ok(subject, 0) || len < 0 || len > 2147483647LL) {
+    if (id == 0 || !nats_token_ok(subject, 0) || len < 0 || len > 2147483647LL) {
         set_err(NATS_INVALID_ARG);
         return (int32_t)NATS_INVALID_ARG;
     }
@@ -332,7 +269,7 @@ int32_t avant_nats_publish(int64_t id, const char *subject, const char *data, in
 }
 
 int32_t avant_nats_publish_request(int64_t id, const char *subject, const char *reply, const char *data, int64_t len) {
-    if (id <= 0 || !nats_token_ok(subject, 0) || (reply && reply[0] && !nats_token_ok(reply, 0)) || len < 0 || len > 2147483647LL) {
+    if (id == 0 || !nats_token_ok(subject, 0) || (reply && reply[0] && !nats_token_ok(reply, 0)) || len < 0 || len > 2147483647LL) {
         set_err(NATS_INVALID_ARG);
         return (int32_t)NATS_INVALID_ARG;
     }
@@ -352,7 +289,7 @@ int32_t avant_nats_publish_request(int64_t id, const char *subject, const char *
 }
 
 void *avant_nats_request(int64_t id, const char *subject, const char *data, int64_t len, int64_t timeout_ms) {
-    if (id <= 0 || !nats_token_ok(subject, 0) || len < 0 || len > 2147483647LL || timeout_ms < 0) {
+    if (id == 0 || !nats_token_ok(subject, 0) || len < 0 || len > 2147483647LL || timeout_ms < 0) {
         set_err(NATS_INVALID_ARG);
         return NULL;
     }
@@ -373,7 +310,7 @@ void *avant_nats_request(int64_t id, const char *subject, const char *data, int6
 }
 
 void *avant_nats_subscribe(int64_t id, const char *subject) {
-    if (id <= 0 || !nats_token_ok(subject, 1)) {
+    if (id == 0 || !nats_token_ok(subject, 1)) {
         set_err(NATS_INVALID_ARG);
         return NULL;
     }
@@ -400,13 +337,14 @@ void *avant_nats_subscribe(int64_t id, const char *subject) {
     pthread_mutex_init(&sh->mu, NULL);
     sh->sub = sub;
     sh->conn = h; /* transfers our conn_acquire_by_id ref to sh */
+    atomic_fetch_add_explicit(&h->struct_refs, 1, memory_order_relaxed);
     sh->refcount = 1;
     sh->closed = 0;
     return sh;
 }
 
 void *avant_nats_queue_subscribe(int64_t id, const char *subject, const char *queue) {
-    if (id <= 0 || !nats_token_ok(subject, 1) || !nats_token_ok(queue, 0)) {
+    if (id == 0 || !nats_token_ok(subject, 1) || !nats_token_ok(queue, 0)) {
         set_err(NATS_INVALID_ARG);
         return NULL;
     }
@@ -433,6 +371,7 @@ void *avant_nats_queue_subscribe(int64_t id, const char *subject, const char *qu
     pthread_mutex_init(&sh->mu, NULL);
     sh->sub = sub;
     sh->conn = h; /* transfers our conn_acquire_by_id ref to sh */
+    atomic_fetch_add_explicit(&h->struct_refs, 1, memory_order_relaxed);
     sh->refcount = 1;
     sh->closed = 0;
     return sh;
@@ -527,7 +466,7 @@ void avant_nats_sub_destroy(void *handle) {
 }
 
 int32_t avant_nats_flush(int64_t id, int64_t timeout_ms) {
-    if (id <= 0 || timeout_ms < 0) {
+    if (id == 0 || timeout_ms < 0) {
         set_err(NATS_INVALID_ARG);
         return (int32_t)NATS_INVALID_ARG;
     }
@@ -611,7 +550,10 @@ static void js_release(AvantNatsJs *h) {
         h->js = NULL;
         h->conn = NULL;
         if (js) jsCtx_Destroy(js);
-        if (conn) conn_release(conn);
+        if (conn) {
+            conn_release(conn);
+            conn_release_struct(conn);
+        }
         free(h);
     }
 }
@@ -695,7 +637,7 @@ static AvantNatsJs *js_table_remove(int64_t id) {
 }
 
 int64_t avant_nats_js_new(int64_t conn_id, int64_t timeout_ms) {
-    if (conn_id <= 0 || timeout_ms < 0) {
+    if (conn_id == 0 || timeout_ms < 0) {
         set_err(NATS_INVALID_ARG);
         return 0;
     }
@@ -726,10 +668,12 @@ int64_t avant_nats_js_new(int64_t conn_id, int64_t timeout_ms) {
     h->conn = conn_h; /* transfer conn ref */
     atomic_init(&h->refcount, 1);
     atomic_init(&h->closed, 0);
+    atomic_fetch_add_explicit(&conn_h->struct_refs, 1, memory_order_relaxed);
     int64_t id = js_table_insert(h);
     if (id <= 0) {
         jsCtx_Destroy(js);
         conn_release(conn_h);
+        conn_release_struct(conn_h);
         free(h);
         set_err(NATS_NO_MEMORY);
         return 0;
@@ -968,7 +912,8 @@ static AvantNatsSub *wrap_js_sub(natsSubscription *sub, AvantNatsConn *conn_h) {
     }
     pthread_mutex_init(&sh->mu, NULL);
     sh->sub = sub;
-    atomic_fetch_add_explicit(&conn_h->refcount, 1, memory_order_relaxed);
+    atomic_fetch_add_explicit(&conn_h->nc_refs, 1, memory_order_relaxed);
+    atomic_fetch_add_explicit(&conn_h->struct_refs, 1, memory_order_relaxed);
     sh->conn = conn_h;
     sh->refcount = 1;
     sh->closed = 0;

@@ -11,6 +11,7 @@ lib NatsC {
   fun avant_nats_last_is_timeout: Int32
   fun blocking avant_nats_is_closed(id: Int): Int32
   fun blocking avant_nats_close(id: Int)
+  fun blocking avant_nats_finalize_client(id: Int)
   fun blocking avant_nats_drain(id: Int, timeout_ms: Int): Int32
   fun blocking avant_nats_publish(id: Int, subject: String, data: String, len: Int): Int32
   fun blocking avant_nats_publish_bytes(id: Int, subject: String, data: Bytes, len: Int): Int32
@@ -210,7 +211,7 @@ pub const class Client {
   fn initialize(self.id) {
     cid = self.id
     gc.finalize(self, () {
-      NatsC.avant_nats_close(cid)
+      NatsC.avant_nats_finalize_client(cid)
     })
   }
 
@@ -222,33 +223,38 @@ pub const class Client {
       return NatsError { msg: "invalid url: control character, whitespace, quote, or backslash" }
     }
     cid = NatsC.avant_nats_connect(url, timeout_ms)
-    if cid > 0 {
+    if cid != 0 {
       return Client.new(cid)
     }
     last_nats_error()
   }
 
   pub fn is_closed: Bool {
-    NatsC.avant_nats_is_closed(self.id).to_i() != 0
+    res = NatsC.avant_nats_is_closed(self.id).to_i() != 0
+    _ = self.id
+    res
   }
 
   pub fn close {
-    gc.unfinalize(self)
     NatsC.avant_nats_close(self.id)
+    _ = self.id
   }
 
   pub fn drain(timeout_ms: Int = 5000): Void | NatsError {
-    if NatsC.avant_nats_drain(self.id, timeout_ms) != 0 {
+    rc = NatsC.avant_nats_drain(self.id, timeout_ms)
+    _ = self.id
+    if rc != 0 {
       return last_nats_error()
     }
-    gc.unfinalize(self)
   }
 
   pub fn publish(subject: String, payload: String): Void | NatsError {
     if has_nul(subject) {
       return NatsError { msg: "invalid subject: embedded NUL byte" }
     }
-    if NatsC.avant_nats_publish(self.id, subject, payload, payload.size) != 0 {
+    rc = NatsC.avant_nats_publish(self.id, subject, payload, payload.size)
+    _ = self.id
+    if rc != 0 {
       return last_nats_error()
     }
   }
@@ -257,7 +263,9 @@ pub const class Client {
     if has_nul(subject) {
       return NatsError { msg: "invalid subject: embedded NUL byte" }
     }
-    if NatsC.avant_nats_publish_bytes(self.id, subject, payload, payload.size) != 0 {
+    rc = NatsC.avant_nats_publish_bytes(self.id, subject, payload, payload.size)
+    _ = self.id
+    if rc != 0 {
       return last_nats_error()
     }
   }
@@ -266,7 +274,9 @@ pub const class Client {
     if has_nul(subject) || has_nul(reply) {
       return NatsError { msg: "invalid subject or reply: embedded NUL byte" }
     }
-    if NatsC.avant_nats_publish_request(self.id, subject, reply, payload, payload.size) != 0 {
+    rc = NatsC.avant_nats_publish_request(self.id, subject, reply, payload, payload.size)
+    _ = self.id
+    if rc != 0 {
       return last_nats_error()
     }
   }
@@ -275,7 +285,9 @@ pub const class Client {
     if has_nul(subject) || has_nul(reply) {
       return NatsError { msg: "invalid subject or reply: embedded NUL byte" }
     }
-    if NatsC.avant_nats_publish_request_bytes(self.id, subject, reply, payload, payload.size) != 0 {
+    rc = NatsC.avant_nats_publish_request_bytes(self.id, subject, reply, payload, payload.size)
+    _ = self.id
+    if rc != 0 {
       return last_nats_error()
     }
   }
@@ -284,7 +296,9 @@ pub const class Client {
     if has_nul(subject) {
       return NatsError { msg: "invalid subject: embedded NUL byte" }
     }
-    if m = NatsC.avant_nats_request(self.id, subject, payload, payload.size, timeout_ms) {
+    raw = NatsC.avant_nats_request(self.id, subject, payload, payload.size, timeout_ms)
+    _ = self.id
+    if m = raw {
       defer NatsC.avant_nats_msg_destroy(m)
       return decode_msg(m)
     }
@@ -295,7 +309,9 @@ pub const class Client {
     if has_nul(subject) {
       return NatsError { msg: "invalid subject: embedded NUL byte" }
     }
-    if m = NatsC.avant_nats_request_bytes(self.id, subject, payload, payload.size, timeout_ms) {
+    raw = NatsC.avant_nats_request_bytes(self.id, subject, payload, payload.size, timeout_ms)
+    _ = self.id
+    if m = raw {
       defer NatsC.avant_nats_msg_destroy(m)
       return decode_msg(m)
     }
@@ -323,7 +339,9 @@ pub const class Client {
   }
 
   pub fn flush(timeout_ms: Int = 5000): Void | NatsError {
-    if NatsC.avant_nats_flush(self.id, timeout_ms) != 0 {
+    rc = NatsC.avant_nats_flush(self.id, timeout_ms)
+    _ = self.id
+    if rc != 0 {
       return last_nats_error()
     }
   }

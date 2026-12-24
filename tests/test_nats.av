@@ -976,6 +976,25 @@ fn main {
       } else e {
         t.check(false, e.message())
       }
+      // Regression test: concurrent GC during last-use blocking request() on temporary Client
+      gc_task = spawn {
+        for _g in 0..8 {
+          _ = _g
+          gc.collect()
+          time.sleep_ms(5)
+        }
+        true
+      }
+      if tmp_c = nats.connect(url, 2000) {
+        if _ = tmp_c.request("no.responder.gc", "hi", 60) {
+          t.check(false, "unexpected reply")
+        } else e {
+          t.check(e.is_timeout(), "temporary Client rooted across blocking request under concurrent GC")
+        }
+      } else e {
+        t.check(false, e.message())
+      }
+      t.check(gc_task.join() ?? false, "concurrent GC task completed cleanly")
       nil
     })
   } else {
