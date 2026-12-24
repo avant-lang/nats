@@ -11,10 +11,14 @@ lib NatsC {
   fun avant_nats_last_is_timeout: Int32
   fun blocking avant_nats_is_closed(id: Int): Int32
   fun blocking avant_nats_close(id: Int)
+  fun blocking avant_nats_finalize_client(id: Int)
   fun blocking avant_nats_drain(id: Int, timeout_ms: Int): Int32
   fun blocking avant_nats_publish(id: Int, subject: String, data: String, len: Int): Int32
+  fun blocking avant_nats_publish_bytes(id: Int, subject: String, data: Bytes, len: Int): Int32
   fun blocking avant_nats_publish_request(id: Int, subject: String, reply: String, data: String, len: Int): Int32
+  fun blocking avant_nats_publish_request_bytes(id: Int, subject: String, reply: String, data: Bytes, len: Int): Int32
   fun blocking avant_nats_request(id: Int, subject: String, data: String, len: Int, timeout_ms: Int): Ptr(Void)?
+  fun blocking avant_nats_request_bytes(id: Int, subject: String, data: Bytes, len: Int, timeout_ms: Int): Ptr(Void)?
   fun blocking avant_nats_subscribe(id: Int, subject: String): Ptr(Void)?
   fun blocking avant_nats_queue_subscribe(id: Int, subject: String, queue: String): Ptr(Void)?
   fun avant_nats_next_msg_nowait_status(sub: Ptr(Void)): Ptr(Void)?
@@ -28,6 +32,57 @@ lib NatsC {
   fun avant_nats_msg_data(m: Ptr(Void)): Ptr(UInt8)
   fun avant_nats_msg_len(m: Ptr(Void)): Int
   fun avant_nats_msg_destroy(m: Ptr(Void))
+
+  fun blocking avant_nats_js_new(conn_id: Int, timeout_ms: Int): Int
+  fun blocking avant_nats_js_close(js_id: Int)
+  fun blocking avant_nats_js_add_stream(js_id: Int, name: String, subjects_nl: String, max_msgs: Int, max_bytes: Int, storage_memory: Int32): Ptr(Void)?
+  fun blocking avant_nats_js_stream_info(js_id: Int, name: String): Ptr(Void)?
+  fun blocking avant_nats_js_delete_stream(js_id: Int, name: String): Int32
+  fun blocking avant_nats_js_purge_stream(js_id: Int, name: String): Int32
+  fun avant_nats_js_si_name(si: Ptr(Void)): Ptr(UInt8)
+  fun avant_nats_js_si_msgs(si: Ptr(Void)): Int
+  fun avant_nats_js_si_bytes(si: Ptr(Void)): Int
+  fun avant_nats_js_si_first_seq(si: Ptr(Void)): Int
+  fun avant_nats_js_si_last_seq(si: Ptr(Void)): Int
+  fun avant_nats_js_si_consumers(si: Ptr(Void)): Int
+  fun avant_nats_js_si_destroy(si: Ptr(Void))
+
+  fun blocking avant_nats_js_publish(js_id: Int, subject: String, data: String, len: Int): Ptr(Void)?
+  fun blocking avant_nats_js_publish_bytes(js_id: Int, subject: String, data: Bytes, len: Int): Ptr(Void)?
+  fun avant_nats_js_pa_stream(pa: Ptr(Void)): Ptr(UInt8)
+  fun avant_nats_js_pa_seq(pa: Ptr(Void)): Int
+  fun avant_nats_js_pa_duplicate(pa: Ptr(Void)): Int32
+  fun avant_nats_js_pa_destroy(pa: Ptr(Void))
+
+  fun blocking avant_nats_js_subscribe_sync(js_id: Int, subject: String, durable: String): Ptr(Void)?
+  fun blocking avant_nats_js_pull_subscribe(js_id: Int, subject: String, durable: String): Ptr(Void)?
+  fun blocking avant_nats_js_next_msg(sub: Ptr(Void), timeout_ms: Int): Ptr(Void)?
+  fun blocking avant_nats_js_fetch(sub: Ptr(Void), batch: Int32, timeout_ms: Int): Ptr(Void)?
+  fun avant_nats_js_batch_len(bp: Ptr(Void)): Int32
+  fun avant_nats_js_batch_take(bp: Ptr(Void), idx: Int): Ptr(Void)?
+  fun blocking avant_nats_js_batch_destroy(bp: Ptr(Void))
+  fun avant_nats_js_msg_raw(jm: Ptr(Void)): Ptr(Void)?
+  fun blocking avant_nats_js_msg_destroy(jm: Ptr(Void))
+  fun blocking avant_nats_msg_ack(jm: Ptr(Void)): Int32
+  fun blocking avant_nats_msg_ack_sync(jm: Ptr(Void)): Int32
+  fun blocking avant_nats_msg_nak(jm: Ptr(Void)): Int32
+
+  fun blocking avant_nats_kv_create(js_id: Int, bucket: String, history: Int32, max_bytes: Int): Int
+  fun blocking avant_nats_kv_open(js_id: Int, bucket: String): Int
+  fun blocking avant_nats_kv_delete_bucket(js_id: Int, bucket: String): Int32
+  fun blocking avant_nats_kv_close(kv_id: Int)
+  fun blocking avant_nats_kv_put(kv_id: Int, key: String, data: String, len: Int): Int
+  fun blocking avant_nats_kv_put_bytes(kv_id: Int, key: String, data: Bytes, len: Int): Int
+  fun avant_nats_kv_is_not_found(p: Ptr(Void)): Int32
+  fun blocking avant_nats_kv_get(kv_id: Int, key: String): Ptr(Void)?
+  fun blocking avant_nats_kv_delete(kv_id: Int, key: String): Int32
+  fun avant_nats_kv_entry_bucket(e: Ptr(Void)): Ptr(UInt8)
+  fun avant_nats_kv_entry_key(e: Ptr(Void)): Ptr(UInt8)
+  fun avant_nats_kv_entry_val(e: Ptr(Void)): Ptr(UInt8)
+  fun avant_nats_kv_entry_len(e: Ptr(Void)): Int
+  fun avant_nats_kv_entry_rev(e: Ptr(Void)): Int
+  fun avant_nats_kv_entry_created(e: Ptr(Void)): Int
+  fun avant_nats_kv_entry_destroy(e: Ptr(Void))
 }
 
 pub struct NatsError: Error {
@@ -54,6 +109,10 @@ pub struct Message {
   pub subject: String
   pub reply: String
   pub data: String
+
+  pub fn data_bytes: Bytes {
+    self.data.bytes
+  }
 }
 
 fn decode_msg(m: Ptr(Void)): Message {
@@ -152,7 +211,7 @@ pub const class Client {
   fn initialize(self.id) {
     cid = self.id
     gc.finalize(self, () {
-      NatsC.avant_nats_close(cid)
+      NatsC.avant_nats_finalize_client(cid)
     })
   }
 
@@ -164,33 +223,49 @@ pub const class Client {
       return NatsError { msg: "invalid url: control character, whitespace, quote, or backslash" }
     }
     cid = NatsC.avant_nats_connect(url, timeout_ms)
-    if cid > 0 {
+    if cid != 0 {
       return Client.new(cid)
     }
     last_nats_error()
   }
 
   pub fn is_closed: Bool {
-    NatsC.avant_nats_is_closed(self.id).to_i() != 0
+    res = NatsC.avant_nats_is_closed(self.id).to_i() != 0
+    _ = self.id
+    res
   }
 
   pub fn close {
-    gc.unfinalize(self)
     NatsC.avant_nats_close(self.id)
+    _ = self.id
   }
 
   pub fn drain(timeout_ms: Int = 5000): Void | NatsError {
-    if NatsC.avant_nats_drain(self.id, timeout_ms) != 0 {
+    rc = NatsC.avant_nats_drain(self.id, timeout_ms)
+    _ = self.id
+    if rc != 0 {
       return last_nats_error()
     }
-    gc.unfinalize(self)
   }
 
   pub fn publish(subject: String, payload: String): Void | NatsError {
     if has_nul(subject) {
       return NatsError { msg: "invalid subject: embedded NUL byte" }
     }
-    if NatsC.avant_nats_publish(self.id, subject, payload, payload.size) != 0 {
+    rc = NatsC.avant_nats_publish(self.id, subject, payload, payload.size)
+    _ = self.id
+    if rc != 0 {
+      return last_nats_error()
+    }
+  }
+
+  pub fn publish_bytes(subject: String, payload: Bytes): Void | NatsError {
+    if has_nul(subject) {
+      return NatsError { msg: "invalid subject: embedded NUL byte" }
+    }
+    rc = NatsC.avant_nats_publish_bytes(self.id, subject, payload, payload.size)
+    _ = self.id
+    if rc != 0 {
       return last_nats_error()
     }
   }
@@ -199,7 +274,20 @@ pub const class Client {
     if has_nul(subject) || has_nul(reply) {
       return NatsError { msg: "invalid subject or reply: embedded NUL byte" }
     }
-    if NatsC.avant_nats_publish_request(self.id, subject, reply, payload, payload.size) != 0 {
+    rc = NatsC.avant_nats_publish_request(self.id, subject, reply, payload, payload.size)
+    _ = self.id
+    if rc != 0 {
+      return last_nats_error()
+    }
+  }
+
+  pub fn publish_request_bytes(subject: String, reply: String, payload: Bytes): Void | NatsError {
+    if has_nul(subject) || has_nul(reply) {
+      return NatsError { msg: "invalid subject or reply: embedded NUL byte" }
+    }
+    rc = NatsC.avant_nats_publish_request_bytes(self.id, subject, reply, payload, payload.size)
+    _ = self.id
+    if rc != 0 {
       return last_nats_error()
     }
   }
@@ -208,7 +296,22 @@ pub const class Client {
     if has_nul(subject) {
       return NatsError { msg: "invalid subject: embedded NUL byte" }
     }
-    if m = NatsC.avant_nats_request(self.id, subject, payload, payload.size, timeout_ms) {
+    raw = NatsC.avant_nats_request(self.id, subject, payload, payload.size, timeout_ms)
+    _ = self.id
+    if m = raw {
+      defer NatsC.avant_nats_msg_destroy(m)
+      return decode_msg(m)
+    }
+    last_nats_error()
+  }
+
+  pub fn request_bytes(subject: String, payload: Bytes, timeout_ms: Int = 5000): Message | NatsError {
+    if has_nul(subject) {
+      return NatsError { msg: "invalid subject: embedded NUL byte" }
+    }
+    raw = NatsC.avant_nats_request_bytes(self.id, subject, payload, payload.size, timeout_ms)
+    _ = self.id
+    if m = raw {
       defer NatsC.avant_nats_msg_destroy(m)
       return decode_msg(m)
     }
@@ -236,9 +339,416 @@ pub const class Client {
   }
 
   pub fn flush(timeout_ms: Int = 5000): Void | NatsError {
-    if NatsC.avant_nats_flush(self.id, timeout_ms) != 0 {
+    rc = NatsC.avant_nats_flush(self.id, timeout_ms)
+    _ = self.id
+    if rc != 0 {
       return last_nats_error()
     }
+  }
+
+  pub fn jetstream(timeout_ms: Int = 5000): JetStream | NatsError {
+    if timeout_ms < 0 {
+      return NatsError { msg: "Invalid Argument" }
+    }
+    jid = NatsC.avant_nats_js_new(self.id, timeout_ms)
+    if jid > 0 {
+      return JetStream.new(jid, self)
+    }
+    last_nats_error()
+  }
+}
+
+pub struct StreamInfo {
+  pub name: String
+  pub msgs: Int
+  pub bytes: Int
+  pub first_seq: Int
+  pub last_seq: Int
+  pub consumers: Int
+}
+
+pub struct PubAck {
+  pub stream: String
+  pub sequence: Int
+  pub duplicate: Bool
+}
+
+pub struct KvEntry {
+  pub bucket: String
+  pub key: String
+  pub value: String
+  pub revision: Int
+  pub created: Int
+
+  pub fn value_bytes: Bytes {
+    self.value.bytes
+  }
+}
+
+pub class JsMessage {
+  msg: Ptr(Void)?
+  client: Client
+  pub subject: String
+  pub reply: String
+  pub data: String
+
+  fn initialize(self.msg, self.client, self.subject, self.reply, self.data) {
+    raw = self.msg
+    gc.finalize(self, () {
+      if m = raw {
+        NatsC.avant_nats_js_msg_destroy(m)
+      }
+    })
+  }
+
+  pub fn data_bytes: Bytes {
+    self.data.bytes
+  }
+
+  pub fn ack: Void | NatsError {
+    m = self.msg ?? return NatsError { msg: "message closed" }
+    if NatsC.avant_nats_msg_ack(m) != 0 {
+      return last_nats_error()
+    }
+  }
+
+  pub fn ack_sync: Void | NatsError {
+    m = self.msg ?? return NatsError { msg: "message closed" }
+    if NatsC.avant_nats_msg_ack_sync(m) != 0 {
+      return last_nats_error()
+    }
+  }
+
+  pub fn nak: Void | NatsError {
+    m = self.msg ?? return NatsError { msg: "message closed" }
+    if NatsC.avant_nats_msg_nak(m) != 0 {
+      return last_nats_error()
+    }
+  }
+
+  pub fn close {
+    gc.unfinalize(self)
+    if m = self.msg {
+      self.msg = nil
+      NatsC.avant_nats_js_msg_destroy(m)
+    }
+  }
+}
+
+fn wrap_js_msg(jm: Ptr(Void), client: Client): JsMessage {
+  d = if raw = NatsC.avant_nats_js_msg_raw(jm) {
+    decode_msg(raw)
+  } else {
+    Message { subject: "", reply: "", data: "" }
+  }
+  JsMessage.new(jm, client, d.subject, d.reply, d.data)
+}
+
+pub class JsSubscription {
+  sub: Ptr(Void)?
+  client: Client
+
+  fn initialize(self.sub, self.client) {
+    raw = self.sub
+    gc.finalize(self, () {
+      if s = raw {
+        NatsC.avant_nats_sub_destroy(s)
+      }
+    })
+  }
+
+  pub fn is_closed: Bool {
+    self.sub.is_nil() || self.client.is_closed()
+  }
+
+  pub fn next_msg(timeout_ms: Int = 5000): JsMessage | NatsError {
+    s = self.sub ?? return NatsError { msg: "subscription closed" }
+    if timeout_ms < 0 {
+      return NatsError { msg: "Invalid Argument" }
+    }
+    if m = NatsC.avant_nats_js_next_msg(s, timeout_ms) {
+      return wrap_js_msg(m, self.client)
+    }
+    last_nats_error()
+  }
+
+  pub fn fetch(batch: Int = 1, timeout_ms: Int = 5000): Array(JsMessage) | NatsError {
+    s = self.sub ?? return NatsError { msg: "subscription closed" }
+    if batch <= 0 || batch > 2147483647 || timeout_ms < 0 {
+      return NatsError { msg: "Invalid Argument" }
+    }
+    if bp = NatsC.avant_nats_js_fetch(s, batch.to_i32(), timeout_ms) {
+      defer NatsC.avant_nats_js_batch_destroy(bp)
+      n = NatsC.avant_nats_js_batch_len(bp).to_i()
+      out: Array(JsMessage) = []
+      out.reserve(n)
+      for i in 0..n {
+        if m = NatsC.avant_nats_js_batch_take(bp, i) {
+          out.push(wrap_js_msg(m, self.client))
+        }
+      }
+      return out
+    }
+    last_nats_error()
+  }
+
+  pub fn unsubscribe: Void | NatsError {
+    s = self.sub ?? return NatsError { msg: "subscription closed" }
+    if NatsC.avant_nats_unsubscribe(s) != 0 {
+      return last_nats_error()
+    }
+  }
+
+  pub fn close {
+    gc.unfinalize(self)
+    if s = self.sub {
+      self.sub = nil
+      NatsC.avant_nats_sub_destroy(s)
+    }
+  }
+}
+
+pub const class KvStore {
+  id: Int
+  client: Client
+
+  fn initialize(self.id, self.client) {
+    kid = self.id
+    gc.finalize(self, () {
+      NatsC.avant_nats_kv_close(kid)
+    })
+  }
+
+  pub fn put(key: String, value: String): Int | NatsError {
+    if has_nul(key) {
+      return NatsError { msg: "invalid key: embedded NUL byte" }
+    }
+    rev = NatsC.avant_nats_kv_put(self.id, key, value, value.size)
+    if rev >= 0 {
+      return rev
+    }
+    last_nats_error()
+  }
+
+  pub fn put_bytes(key: String, value: Bytes): Int | NatsError {
+    if has_nul(key) {
+      return NatsError { msg: "invalid key: embedded NUL byte" }
+    }
+    rev = NatsC.avant_nats_kv_put_bytes(self.id, key, value, value.size)
+    if rev >= 0 {
+      return rev
+    }
+    last_nats_error()
+  }
+
+  pub fn get(key: String): KvEntry? | NatsError {
+    if has_nul(key) {
+      return NatsError { msg: "invalid key: embedded NUL byte" }
+    }
+    if p = NatsC.avant_nats_kv_get(self.id, key) {
+      if NatsC.avant_nats_kv_is_not_found(p) != 0 {
+        return nil
+      }
+      defer NatsC.avant_nats_kv_entry_destroy(p)
+      b = String.from_c(NatsC.avant_nats_kv_entry_bucket(p))
+      k = String.from_c(NatsC.avant_nats_kv_entry_key(p))
+      n = NatsC.avant_nats_kv_entry_len(p)
+      v = if n > 0 { String.from_c(NatsC.avant_nats_kv_entry_val(p), n) } else { "" }
+      return KvEntry {
+        bucket: b,
+        key: k,
+        value: v,
+        revision: NatsC.avant_nats_kv_entry_rev(p),
+        created: NatsC.avant_nats_kv_entry_created(p),
+      }
+    }
+    last_nats_error()
+  }
+
+  pub fn delete(key: String): Void | NatsError {
+    if has_nul(key) {
+      return NatsError { msg: "invalid key: embedded NUL byte" }
+    }
+    if NatsC.avant_nats_kv_delete(self.id, key) != 0 {
+      return last_nats_error()
+    }
+  }
+
+  pub fn close {
+    gc.unfinalize(self)
+    NatsC.avant_nats_kv_close(self.id)
+  }
+}
+
+fn decode_stream_info(si: Ptr(Void)): StreamInfo {
+  StreamInfo {
+    name: String.from_c(NatsC.avant_nats_js_si_name(si)),
+    msgs: NatsC.avant_nats_js_si_msgs(si),
+    bytes: NatsC.avant_nats_js_si_bytes(si),
+    first_seq: NatsC.avant_nats_js_si_first_seq(si),
+    last_seq: NatsC.avant_nats_js_si_last_seq(si),
+    consumers: NatsC.avant_nats_js_si_consumers(si),
+  }
+}
+
+fn decode_pub_ack(pa: Ptr(Void)): PubAck {
+  PubAck {
+    stream: String.from_c(NatsC.avant_nats_js_pa_stream(pa)),
+    sequence: NatsC.avant_nats_js_pa_seq(pa),
+    duplicate: NatsC.avant_nats_js_pa_duplicate(pa) != 0,
+  }
+}
+
+pub const class JetStream {
+  id: Int
+  client: Client
+
+  fn initialize(self.id, self.client) {
+    jid = self.id
+    gc.finalize(self, () {
+      NatsC.avant_nats_js_close(jid)
+    })
+  }
+
+  pub fn add_stream(
+    name: String,
+    subjects: Array(String),
+    max_msgs: Int = -1,
+    max_bytes: Int = -1,
+    storage_memory: Bool = false
+  ): StreamInfo | NatsError {
+    if has_nul(name) || subjects.size == 0 || max_msgs < -1 || max_bytes < -1 {
+      return NatsError { msg: "Invalid Argument" }
+    }
+    joined = Buf.new(64)
+    for i in 0..subjects.size {
+      s = subjects[i]
+      if s.size == 0 {
+        return NatsError { msg: "Invalid Argument" }
+      }
+      for b in s.bytes {
+        if b <= 32 || b == 127 {
+          return NatsError { msg: "invalid subject: whitespace or control byte" }
+        }
+      }
+      if i > 0 {
+        joined.push_byte(10)
+      }
+      joined.push_str(s)
+    }
+    mem_flag = if storage_memory { 1 } else { 0 }
+    if si = NatsC.avant_nats_js_add_stream(self.id, name, joined.to_s(), max_msgs, max_bytes, mem_flag.to_i32()) {
+      defer NatsC.avant_nats_js_si_destroy(si)
+      return decode_stream_info(si)
+    }
+    last_nats_error()
+  }
+
+  pub fn stream_info(name: String): StreamInfo | NatsError {
+    if has_nul(name) {
+      return NatsError { msg: "Invalid Argument" }
+    }
+    if si = NatsC.avant_nats_js_stream_info(self.id, name) {
+      defer NatsC.avant_nats_js_si_destroy(si)
+      return decode_stream_info(si)
+    }
+    last_nats_error()
+  }
+
+  pub fn delete_stream(name: String): Void | NatsError {
+    if has_nul(name) {
+      return NatsError { msg: "Invalid Argument" }
+    }
+    if NatsC.avant_nats_js_delete_stream(self.id, name) != 0 {
+      return last_nats_error()
+    }
+  }
+
+  pub fn purge_stream(name: String): Void | NatsError {
+    if has_nul(name) {
+      return NatsError { msg: "Invalid Argument" }
+    }
+    if NatsC.avant_nats_js_purge_stream(self.id, name) != 0 {
+      return last_nats_error()
+    }
+  }
+
+  pub fn publish(subject: String, payload: String): PubAck | NatsError {
+    if has_nul(subject) {
+      return NatsError { msg: "invalid subject: embedded NUL byte" }
+    }
+    if pa = NatsC.avant_nats_js_publish(self.id, subject, payload, payload.size) {
+      defer NatsC.avant_nats_js_pa_destroy(pa)
+      return decode_pub_ack(pa)
+    }
+    last_nats_error()
+  }
+
+  pub fn publish_bytes(subject: String, payload: Bytes): PubAck | NatsError {
+    if has_nul(subject) {
+      return NatsError { msg: "invalid subject: embedded NUL byte" }
+    }
+    if pa = NatsC.avant_nats_js_publish_bytes(self.id, subject, payload, payload.size) {
+      defer NatsC.avant_nats_js_pa_destroy(pa)
+      return decode_pub_ack(pa)
+    }
+    last_nats_error()
+  }
+
+  pub fn subscribe(subject: String, durable: String = ""): JsSubscription | NatsError {
+    if has_nul(subject) || has_nul(durable) {
+      return NatsError { msg: "invalid subject or durable: embedded NUL byte" }
+    }
+    if s = NatsC.avant_nats_js_subscribe_sync(self.id, subject, durable) {
+      return JsSubscription.new(s, self.client)
+    }
+    last_nats_error()
+  }
+
+  pub fn pull_subscribe(subject: String, durable: String): JsSubscription | NatsError {
+    if has_nul(subject) || has_nul(durable) {
+      return NatsError { msg: "invalid subject or durable: embedded NUL byte" }
+    }
+    if s = NatsC.avant_nats_js_pull_subscribe(self.id, subject, durable) {
+      return JsSubscription.new(s, self.client)
+    }
+    last_nats_error()
+  }
+
+  pub fn create_kv(bucket: String, history: Int = 1, max_bytes: Int = -1): KvStore | NatsError {
+    if has_nul(bucket) || history < 1 || history > 64 || max_bytes < -1 {
+      return NatsError { msg: "Invalid Argument" }
+    }
+    kid = NatsC.avant_nats_kv_create(self.id, bucket, history.to_i32(), max_bytes)
+    if kid > 0 {
+      return KvStore.new(kid, self.client)
+    }
+    last_nats_error()
+  }
+
+  pub fn kv(bucket: String): KvStore | NatsError {
+    if has_nul(bucket) {
+      return NatsError { msg: "Invalid Argument" }
+    }
+    kid = NatsC.avant_nats_kv_open(self.id, bucket)
+    if kid > 0 {
+      return KvStore.new(kid, self.client)
+    }
+    last_nats_error()
+  }
+
+  pub fn delete_kv(bucket: String): Void | NatsError {
+    if has_nul(bucket) {
+      return NatsError { msg: "Invalid Argument" }
+    }
+    if NatsC.avant_nats_kv_delete_bucket(self.id, bucket) != 0 {
+      return last_nats_error()
+    }
+  }
+
+  pub fn close {
+    gc.unfinalize(self)
+    NatsC.avant_nats_js_close(self.id)
   }
 }
 

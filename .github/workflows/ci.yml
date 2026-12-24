@@ -2,19 +2,33 @@ name: CI
 
 on:
   push:
-    branches: [main]
+    branches: [master]
   pull_request:
+    branches: [master]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.ref != 'refs/heads/master' }}
 
 jobs:
   test:
-    runs-on: ubuntu-latest
-    services:
-      nats:
-        image: nats:2-alpine
-        ports:
-          - 4222:4222
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Start NATS 2 with JetStream
+        run: |
+          docker run -d --rm --name nats-ci -p 127.0.0.1:4222:4222 nats:2-alpine -js
+          for _ in $(seq 1 30); do
+            if (echo > /dev/tcp/127.0.0.1/4222) 2>/dev/null; then
+              break
+            fi
+            sleep 1
+          done
 
       - name: Install libnats
         run: |
@@ -26,15 +40,74 @@ jobs:
           mkdir -p "$HOME/.avant"
           curl -fsSL https://github.com/avant-lang/avant/releases/latest/download/avant-linux-x86_64.tar.gz \
             | tar -xz -C "$HOME/.avant" --strip-components=1
-          echo "$HOME/.avant/bin" >> "$GITHUB_PATH"
+          echo "$HOME/.avant" >> "$GITHUB_PATH"
 
       - name: Format check
         run: avant format --check nats.av tests/ bench/
 
       - name: Unit tests with coverage
-        run: avant test --coverage
+        run: |
+          avant test --coverage --junit junit-unit.xml tests/test_nats.av
+          cp coverage/lcov.info coverage/unit.lcov
 
-      - name: Live NATS 2 integration tests
+      - name: Live NATS 2 + JetStream integration tests with coverage
         env:
           NATS_URL: nats://127.0.0.1:4222
-        run: avant run tests/live_nats.av
+        run: |
+          avant test --coverage --junit junit-live.xml tests/live_nats.av
+          cp coverage/lcov.info coverage/live.lcov
+
+      - name: Mutation testing on nats.av
+        env:
+          NATS_URL: nats://127.0.0.1:4222
+        run: avant test --mutate --jobs 4 --mutate-filter /nats.av --mutate-min 90 tests/test_nats.av tests/live_nats.av
+
+      - name: Stop NATS container
+        if: always()
+        run: docker rm -f nats-ci || true
+
+      - name: Upload unit coverage to Codecov (soft)
+        if: always() && hashFiles('coverage/unit.lcov') != ''
+        continue-on-error: true
+        uses: codecov/codecov-action@303a32d7a59b442fa8d48b6a1cc6825c09c847a5 # v7.1.1
+        with:
+          token: ${{ secrets.CODECOV_TOKEN }}
+          files: coverage/unit.lcov
+          flags: unit
+          fail_ci_if_error: false
+          disable_search: true
+
+      - name: Upload live coverage to Codecov (soft)
+        if: always() && hashFiles('coverage/live.lcov') != ''
+        continue-on-error: true
+        uses: codecov/codecov-action@303a32d7a59b442fa8d48b6a1cc6825c09c847a5 # v7.1.1
+        with:
+          token: ${{ secrets.CODECOV_TOKEN }}
+          files: coverage/live.lcov
+          flags: live
+          fail_ci_if_error: false
+          disable_search: true
+
+      - name: Upload unit test analytics to Codecov (soft)
+        if: always() && hashFiles('junit-unit.xml') != ''
+        continue-on-error: true
+        uses: codecov/codecov-action@303a32d7a59b442fa8d48b6a1cc6825c09c847a5 # v7.1.1
+        with:
+          token: ${{ secrets.CODECOV_TOKEN }}
+          files: junit-unit.xml
+          flags: unit
+          report_type: test_results
+          fail_ci_if_error: false
+          disable_search: true
+
+      - name: Upload live test analytics to Codecov (soft)
+        if: always() && hashFiles('junit-live.xml') != ''
+        continue-on-error: true
+        uses: codecov/codecov-action@303a32d7a59b442fa8d48b6a1cc6825c09c847a5 # v7.1.1
+        with:
+          token: ${{ secrets.CODECOV_TOKEN }}
+          files: junit-live.xml
+          flags: live
+          report_type: test_results
+          fail_ci_if_error: false
+          disable_search: true

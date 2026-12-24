@@ -829,6 +829,174 @@ fn main {
       }
       nil
     })
+
+    t.test("zero-copy Bytes payloads and JetStream offline validation", () {
+      if c = nats.connect(url, 2000) {
+        defer c.close()
+        sub = c.subscribe("bin.bytes.>") else e {
+          t.check(false, e.message())
+          return nil
+        }
+        defer sub.close()
+        _ = c.flush(2000)
+
+        raw_buf = Buf.new(6)
+        raw_buf.push_byte(0)
+        raw_buf.push_byte(1)
+        raw_buf.push_byte(255)
+        raw_buf.push_byte(0)
+        raw_buf.push_byte(42)
+        payload = raw_buf.to_bytes()
+
+        t.check(is_ok(c.publish_bytes("bin.bytes.one", payload)), "publish_bytes ok")
+        t.check(is_ok(c.publish_request_bytes("bin.bytes.req", "reply.box", payload)), "publish_request_bytes ok")
+        _ = c.flush(2000)
+
+        if m1 = sub.next_msg(2000) {
+          b1 = m1.data_bytes()
+          t.check(b1.size == 5 && b1[0] == 0 && b1[2] == 255 && b1[4] == 42, "publish_bytes roundtrip preserves raw bytes")
+        } else e {
+          t.check(false, e.message())
+        }
+        if m2 = sub.next_msg(2000) {
+          b2 = m2.data_bytes()
+          t.check(m2.reply == "reply.box" && b2.size == 5 && b2[2] == 255, "publish_request_bytes roundtrip")
+        } else e {
+          t.check(false, e.message())
+        }
+
+        // request_bytes roundtrip via mock echo (replies "echo:" + payload)
+        if rep = c.request_bytes("rpc.echo", payload, 2000) {
+          rb = rep.data_bytes()
+          t.check(rb.size == 10 && rb[5] == 0 && rb[7] == 255 && rb[9] == 42, "request_bytes roundtrip")
+        } else e {
+          t.check(false, e.message())
+        }
+
+        // NUL subject rejection for Bytes variants
+        t.check(!is_ok(c.publish_bytes("bad\u{0}s", payload)), "publish_bytes rejects NUL subject")
+        t.check(!is_ok(c.publish_request_bytes("bad\u{0}s", "r", payload)), "publish_request_bytes rejects NUL subject")
+        t.check(!is_ok(c.publish_request_bytes("ok", "bad\u{0}r", payload)), "publish_request_bytes rejects NUL reply")
+        if _ = c.request_bytes("bad\u{0}s", payload, 500) {
+          t.check(false, "request_bytes should reject NUL")
+        } else _ {
+          t.check(true, "request_bytes rejects NUL subject")
+        }
+
+        // JetStream handle creation & argument validation (offline)
+        if _ = c.jetstream(-1) {
+          t.check(false, "jetstream negative timeout")
+        } else _ {
+          t.check(true, "jetstream rejects negative timeout")
+        }
+        js = c.jetstream(500) else e {
+          t.check(false, e.message())
+          return nil
+        }
+        empty_subjs: Array(String) = []
+        if _ = js.add_stream("S", empty_subjs) {
+          t.check(false, "add_stream empty subjects")
+        } else _ {
+          t.check(true, "add_stream rejects empty subjects")
+        }
+        if _ = js.add_stream("bad\u{0}s", ["a.*"]) {
+          t.check(false, "add_stream NUL name")
+        } else _ {
+          t.check(true, "add_stream rejects NUL name")
+        }
+        if _ = js.add_stream("S", ["a.b\nc.d"]) {
+          t.check(false, "add_stream newline injection")
+        } else _ {
+          t.check(true, "add_stream rejects newline delimiter injection")
+        }
+        if _ = js.add_stream("S", ["a.*", ""]) {
+          t.check(false, "add_stream trailing empty subject")
+        } else _ {
+          t.check(true, "add_stream rejects empty subject")
+        }
+        if _ = js.add_stream("S", ["a.*"], max_msgs: -2) {
+          t.check(false, "add_stream max_msgs < -1")
+        } else _ {
+          t.check(true, "add_stream rejects max_msgs < -1")
+        }
+        if _ = js.create_kv("B", history: 0) {
+          t.check(false, "create_kv bad history")
+        } else _ {
+          t.check(true, "create_kv rejects history < 1")
+        }
+        if _ = js.create_kv("B", history: 1, max_bytes: -2) {
+          t.check(false, "create_kv max_bytes < -1")
+        } else _ {
+          t.check(true, "create_kv rejects max_bytes < -1")
+        }
+        // JetStream timeout_ms == 0 default branch (kills < -> <= and > -> >= mutants)
+        if js0 = c.jetstream(timeout_ms: 0) {
+          js0.close()
+          t.check(true, "jetstream(timeout_ms: 0) succeeds")
+        } else e {
+          t.check(false, e.message())
+        }
+        // Bytes FFI error paths on bad subjects & closed client
+        t.check(!is_ok(c.publish_bytes("bad subject", "x".bytes)), "publish_bytes rejects bad subject")
+        t.check(!is_ok(c.publish_request_bytes("bad subject", "r", "x".bytes)), "publish_request_bytes rejects bad subject")
+        if _ = c.request_bytes("bad subject", "x".bytes, 100) {
+          t.check(false, "request_bytes bad subject")
+        } else _ {
+          t.check(true, "request_bytes rejects bad subject")
+        }
+        // JetStream NUL-byte validation across all JetStream methods
+        t.check(!is_ok(js.delete_stream("a\u{0}b")), "delete_stream rejects NUL")
+        if _ = js.stream_info("a\u{0}b") { t.check(false, "stream_info NUL") } else _ { t.check(true, "stream_info rejects NUL") }
+        t.check(!is_ok(js.purge_stream("a\u{0}b")), "purge_stream rejects NUL")
+        if _ = js.publish("a\u{0}b", "x") { t.check(false, "js.publish NUL") } else _ { t.check(true, "js.publish rejects NUL") }
+        if _ = js.publish_bytes("a\u{0}b", "x".bytes) { t.check(false, "js.publish_bytes NUL") } else _ { t.check(true, "js.publish_bytes rejects NUL") }
+        if _ = js.subscribe("a\u{0}b") { t.check(false, "js.subscribe NUL") } else _ { t.check(true, "js.subscribe rejects NUL") }
+        if _ = js.pull_subscribe("a\u{0}b", "d") { t.check(false, "js.pull_subscribe NUL") } else _ { t.check(true, "js.pull_subscribe rejects NUL") }
+        if _ = js.kv("a\u{0}b") { t.check(false, "js.kv NUL") } else _ { t.check(true, "js.kv rejects NUL") }
+        t.check(!is_ok(js.delete_kv("a\u{0}b")), "js.delete_kv rejects NUL")
+        js.close()
+        js.close()
+        if _ = js.stream_info("S") {
+          t.check(false, "closed js stream_info")
+        } else e {
+          t.check(e.message() == "connection closed", "closed JetStream reports connection closed")
+        }
+        if _ = js.add_stream("S", ["a.1", "a.2"]) { t.check(false, "closed add_stream") } else _ { t.check(true, "closed add_stream multi-subject fails") }
+        t.check(!is_ok(js.delete_stream("S")), "closed delete_stream fails")
+        t.check(!is_ok(js.purge_stream("S")), "closed purge_stream fails")
+        if _ = js.publish("s", "x") { t.check(false, "closed js.publish") } else _ { t.check(true, "closed js.publish fails") }
+        if _ = js.publish_bytes("s", "x".bytes) { t.check(false, "closed js.publish_bytes") } else _ { t.check(true, "closed js.publish_bytes fails") }
+        if _ = js.subscribe("s") { t.check(false, "closed js.subscribe") } else _ { t.check(true, "closed js.subscribe fails") }
+        if _ = js.pull_subscribe("s", "d") { t.check(false, "closed js.pull_subscribe") } else _ { t.check(true, "closed js.pull_subscribe fails") }
+        if _ = js.create_kv("B") { t.check(false, "closed create_kv") } else _ { t.check(true, "closed create_kv fails") }
+        if _ = js.kv("B") { t.check(false, "closed kv") } else _ { t.check(true, "closed kv fails") }
+        t.check(!is_ok(js.delete_kv("B")), "closed delete_kv fails")
+        c.close()
+        if _ = c.jetstream() { t.check(false, "closed client jetstream") } else _ { t.check(true, "closed client jetstream fails") }
+      } else e {
+        t.check(false, e.message())
+      }
+      // Regression test: concurrent GC during last-use blocking request() on temporary Client
+      gc_task = spawn {
+        for _g in 0..8 {
+          _ = _g
+          gc.collect()
+          time.sleep_ms(5)
+        }
+        true
+      }
+      if tmp_c = nats.connect(url, 2000) {
+        if _ = tmp_c.request("no.responder.gc", "hi", 60) {
+          t.check(false, "unexpected reply")
+        } else e {
+          t.check(e.is_timeout(), "temporary Client rooted across blocking request under concurrent GC")
+        }
+      } else e {
+        t.check(false, e.message())
+      }
+      t.check(gc_task.join() ?? false, "concurrent GC task completed cleanly")
+      nil
+    })
   } else {
     t.check(false, "server failed to bind")
   }

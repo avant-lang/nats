@@ -1,5 +1,6 @@
 // Live integration test against a real nats-server.
 // Run with: NATS_URL=nats://127.0.0.1:24222 avant run tests/live_nats.av
+import std.gc
 import std.process
 import std.sync
 import std.testing
@@ -42,6 +43,8 @@ fn main {
     } else e {
       t.check(false, e.message())
     }
+    sub_star.close()
+    sub_gt.close()
 
     // True queue group single-delivery across 2 subscribers on real nats-server
     q1 = c.queue_subscribe("avant.q.work", "workers") else e {
@@ -77,6 +80,8 @@ fn main {
       }
     }
     t.check(got == 20, "live queue group delivered exactly 20 messages total across 2 workers")
+    q1.close()
+    q2.close()
 
     // Request/reply with responder running in another spawn task sharing the same const Client
     ready = sync.Channel(Bool).new(1)
@@ -108,6 +113,274 @@ fn main {
       return nil
     }
     t.check(c.is_closed(), "live client closed after drain")
+    nil
+  })
+
+  t.test("JetStream streams, Bytes publish, push/pull consumers, ack/nak, and KV bucket", () {
+    c = nats.connect(url, 3000) else e {
+      t.check(false, "js connect failed: ${e.message()}")
+      return nil
+    }
+    defer c.close()
+
+    js = c.jetstream(3000) else e {
+      t.check(false, "jetstream failed: ${e.message()}")
+      return nil
+    }
+    defer js.close()
+
+    // Clean any leftover stream/bucket from a previous run
+    _ = js.delete_stream("AVANT_TEST_STREAM")
+    _ = js.delete_kv("AVANT_TEST_KV")
+
+    si = js.add_stream("AVANT_TEST_STREAM", ["avant.js.>"], max_msgs: 1000, storage_memory: true) else e {
+      t.check(false, "add_stream failed: ${e.message()}")
+      return nil
+    }
+    t.check(si.name == "AVANT_TEST_STREAM" && si.msgs == 0, "live JetStream add_stream")
+
+    // Publish String and binary Bytes concurrently across spawn tasks sharing const JetStream
+    raw_buf = Buf.new(4)
+    raw_buf.push_byte(0)
+    raw_buf.push_byte(255)
+    raw_buf.push_byte(1)
+    raw_buf.push_byte(42)
+    bin_payload = raw_buf.to_bytes()
+
+    pa1 = js.publish("avant.js.orders", "order-1") else e {
+      t.check(false, "js.publish failed: ${e.message()}")
+      return nil
+    }
+    t.check(pa1.stream == "AVANT_TEST_STREAM" && pa1.sequence == 1 && !pa1.duplicate, "live js.publish ack")
+
+    pa_task = spawn {
+      if pa = js.publish_bytes("avant.js.orders", bin_payload) { pa.sequence } else _ { 0 }
+    }
+    t.check((pa_task.join() ?? 0) == 2, "live js.publish_bytes from spawn task")
+
+    si2 = js.stream_info("AVANT_TEST_STREAM") else e {
+      t.check(false, "stream_info failed: ${e.message()}")
+      return nil
+    }
+    t.check(si2.msgs == 2 && si2.last_seq == 2, "live stream_info reflects 2 messages")
+
+    // Pull consumer: fetch batch of 2, nak first (redelivered), ack_sync both
+    psub = js.pull_subscribe("avant.js.orders", "avant_pull_worker") else e {
+      t.check(false, "pull_subscribe failed: ${e.message()}")
+      return nil
+    }
+    defer psub.close()
+
+    msgs = psub.fetch(2, 2000) else e {
+      t.check(false, "fetch failed: ${e.message()}")
+      return nil
+    }
+    t.check(msgs.size == 2, "live pull fetch returned 2 messages")
+    if msgs.size == 2 {
+      m0 = msgs[0]
+      m1 = msgs[1]
+      t.check(m0.data == "order-1", "pull msg 0 data")
+      b1 = m1.data_bytes()
+      t.check(b1.size == 4 && b1[0] == 0 && b1[1] == 255 && b1[3] == 42, "pull msg 1 raw bytes")
+      m0.nak() else e {
+        t.check(false, "nak failed: ${e.message()}")
+        return nil
+      }
+      m1.ack_sync() else e {
+        t.check(false, "ack_sync failed: ${e.message()}")
+        return nil
+      }
+      m0.close()
+      m1.close()
+      // Redelivered m0
+      redel = psub.fetch(1, 2000) else e {
+        t.check(false, "redeliver fetch failed: ${e.message()}")
+        return nil
+      }
+      t.check(redel.size == 1 && redel[0].data == "order-1", "nak triggered redelivery")
+      if redel.size == 1 {
+        redel[0].ack_sync() else e {
+          t.check(false, "redel ack_sync failed: ${e.message()}")
+          return nil
+        }
+        redel[0].close()
+      }
+    }
+
+    // Push consumer: close JsSubscription BEFORE acking JsMessage (regression test for sub refcount lifetime)
+    push_sub = js.subscribe("avant.js.orders", durable: "avant_push_worker") else e {
+      t.check(false, "js.subscribe failed: ${e.message()}")
+      return nil
+    }
+    pm = push_sub.next_msg(2000) else e {
+      t.check(false, "push next_msg failed: ${e.message()}")
+      return nil
+    }
+    push_sub.close()
+    t.check(pm.data == "order-1", "live push consumer received message")
+    pm.ack() else e {
+      t.check(false, "push ack after sub.close failed: ${e.message()}")
+      return nil
+    }
+    pm.close()
+
+    // Purge & delete stream
+    js.purge_stream("AVANT_TEST_STREAM") else e {
+      t.check(false, "purge failed: ${e.message()}")
+      return nil
+    }
+    si3 = js.stream_info("AVANT_TEST_STREAM") else e {
+      t.check(false, "stream_info after purge: ${e.message()}")
+      return nil
+    }
+    t.check(si3.msgs == 0, "purge_stream emptied stream")
+    js.delete_stream("AVANT_TEST_STREAM") else e {
+      t.check(false, "delete_stream failed: ${e.message()}")
+      return nil
+    }
+
+    // JetStream KV bucket (thread-safe const class KvStore)
+    kv = js.create_kv("AVANT_TEST_KV", history: 3) else e {
+      t.check(false, "create_kv failed: ${e.message()}")
+      return nil
+    }
+    defer kv.close()
+
+    rev1 = kv.put("greeting", "hello") else e {
+      t.check(false, "kv.put failed: ${e.message()}")
+      return nil
+    }
+    t.check(rev1 >= 1, "kv.put returned revision >= 1")
+
+    kv_task = spawn {
+      kv.put_bytes("bin", bin_payload) else _ { 0 }
+    }
+    t.check((kv_task.join() ?? 0) >= 2, "kv.put_bytes from spawn task")
+
+    opt1 = kv.get("greeting") else e {
+      t.check(false, "kv.get failed: ${e.message()}")
+      return nil
+    }
+    if e1 = opt1 {
+      t.check(e1.key == "greeting" && e1.value == "hello" && e1.revision == rev1, "kv.get hit")
+    } else {
+      t.check(false, "kv.get unexpectedly nil")
+    }
+    opt2 = kv.get("bin") else e {
+      t.check(false, "kv.get bin failed: ${e.message()}")
+      return nil
+    }
+    if e2 = opt2 {
+      vb = e2.value_bytes()
+      t.check(vb.size == 4 && vb[0] == 0 && vb[1] == 255 && vb[3] == 42, "kv.get binary bytes")
+    } else {
+      t.check(false, "kv.get bin unexpectedly nil")
+    }
+
+    kv.delete("greeting") else e {
+      t.check(false, "kv.delete failed: ${e.message()}")
+      return nil
+    }
+    opt3 = kv.get("greeting") else e {
+      t.check(false, "kv.get after delete errored: ${e.message()}")
+      return nil
+    }
+    if _ = opt3 {
+      t.check(false, "kv.get after delete should be nil")
+    } else {
+      t.check(true, "kv.get returns nil after delete")
+    }
+
+    // Reopen existing bucket via js.kv(...) + NUL key & closed KV error paths
+    kv2 = js.kv("AVANT_TEST_KV") else e {
+      t.check(false, "js.kv reopen failed: ${e.message()}")
+      return nil
+    }
+    if _ = kv2.put("a\u{0}b", "v") { t.check(false, "kv put NUL") } else _ { t.check(true, "kv.put rejects NUL key") }
+    if _ = kv2.put_bytes("a\u{0}b", "v".bytes) { t.check(false, "kv put_bytes NUL") } else _ { t.check(true, "kv.put_bytes rejects NUL key") }
+    if _ = kv2.get("a\u{0}b") { t.check(false, "kv get NUL") } else _ { t.check(true, "kv.get rejects NUL key") }
+    switch kv2.delete("a\u{0}b") {
+      case nats.NatsError { t.check(true, "kv.delete rejects NUL key") }
+      else { t.check(false, "kv delete NUL") }
+    }
+    kv2.close()
+    if _ = kv2.put("k", "v") { t.check(false, "closed kv put") } else _ { t.check(true, "closed kv.put fails") }
+    if _ = kv2.put_bytes("k", "v".bytes) { t.check(false, "closed kv put_bytes") } else _ { t.check(true, "closed kv.put_bytes fails") }
+    if _ = kv2.get("k") { t.check(false, "closed kv get") } else _ { t.check(true, "closed kv.get fails") }
+    switch kv2.delete("k") {
+      case nats.NatsError { t.check(true, "closed kv.delete fails") }
+      else { t.check(false, "closed kv delete") }
+    }
+
+    // JsSub edge cases: is_closed, invalid args, timeout, unsubscribe, double-unsubscribe, GC finalizers
+    _ = js.add_stream("AVANT_SUB_EDGE", ["avant.edge.*"])
+    if esub = js.subscribe("avant.edge.a") {
+      t.check(!esub.is_closed(), "JsSub open before close")
+      if _ = esub.next_msg(-1) { t.check(false, "neg timeout") } else _ { t.check(true, "JsSub.next_msg rejects negative timeout") }
+      if _ = esub.next_msg(0) { t.check(false, "zero timeout") } else e { t.check(e.is_timeout(), "JsSub.next_msg(0) times out with is_timeout()") }
+      if _ = esub.next_msg(30) { t.check(false, "empty timeout") } else _ { t.check(true, "JsSub.next_msg times out on empty stream") }
+      if _ = esub.fetch(0, 50) { t.check(false, "bad batch") } else _ { t.check(true, "JsSub.fetch rejects batch <= 0") }
+      if _ = esub.fetch(1, 30) { t.check(false, "fetch on push") } else _ { t.check(true, "JsSub.fetch errors on push sub") }
+      // Publish one message to test JsMessage.close() + ack/ack_sync/nak error on closed msg
+      _ = js.publish("avant.edge.a", "edge-msg")
+      if em = esub.next_msg(2000) {
+        em.close()
+        switch em.ack() { case nats.NatsError { t.check(true, "closed JsMessage.ack errors") } else { t.check(false, "closed ack") } }
+        switch em.ack_sync() { case nats.NatsError { t.check(true, "closed JsMessage.ack_sync errors") } else { t.check(false, "closed ack_sync") } }
+        switch em.nak() { case nats.NatsError { t.check(true, "closed JsMessage.nak errors") } else { t.check(false, "closed nak") } }
+      }
+      // Exercise unclosed JsMessage GC finalizer safety net
+      _ = js.publish("avant.edge.a", "gc-msg")
+      if _ = esub.next_msg(2000) {
+        t.check(true, "received JsMessage to be GC-finalized")
+      }
+      switch esub.unsubscribe() {
+        case e: nats.NatsError { t.check(false, "unsubscribe: ${e.message()}") }
+        else { t.check(true, "JsSub.unsubscribe ok") }
+      }
+      switch esub.unsubscribe() {
+        case nats.NatsError { t.check(true, "second JsSub.unsubscribe errors") }
+        else { t.check(false, "second unsub should fail") }
+      }
+      esub.close()
+      t.check(esub.is_closed(), "JsSub closed after close")
+      switch esub.unsubscribe() {
+        case nats.NatsError { t.check(true, "closed JsSub.unsubscribe errors") }
+        else { t.check(false, "closed unsub") }
+      }
+    } else e {
+      t.check(false, "edge subscribe failed: ${e.message()}")
+    }
+    // Create KV bucket with exact boundaries history: 1 and history: 64
+    if kv_h1 = js.create_kv("AVANT_KV_H1", history: 1) {
+      t.check(true, "create_kv with history: 1 succeeds")
+      _ = kv_h1
+    } else e {
+      t.check(false, "create_kv history=1 failed: ${e.message()}")
+    }
+    if kv_h64 = js.create_kv("AVANT_KV_H64", history: 64) {
+      kv_h64.close()
+      t.check(true, "create_kv with history: 64 succeeds")
+    } else e {
+      t.check(false, "create_kv history=64 failed: ${e.message()}")
+    }
+    // Exercise unclosed JsSub, KvStore, and JetStream GC finalizer safety nets
+    if _ = js.subscribe("avant.edge.gc") {
+      t.check(true, "created unclosed JsSub for GC finalizer")
+    }
+    if _ = c.jetstream(timeout_ms: 2000) {
+      t.check(true, "created unclosed JetStream for GC finalizer")
+    }
+    gc.collect()
+    gc.collect()
+    _ = js.delete_kv("AVANT_KV_H1")
+    _ = js.delete_kv("AVANT_KV_H64")
+    _ = js.delete_stream("AVANT_SUB_EDGE")
+
+    js.delete_kv("AVANT_TEST_KV") else e {
+      t.check(false, "delete_kv failed: ${e.message()}")
+      return nil
+    }
     nil
   })
 

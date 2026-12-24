@@ -11,6 +11,7 @@ A fast, thread-safe NATS client for [Avant](https://github.com/avant-lang/avant)
   - [Publish and Flush](#publish-and-flush)
   - [Subscriptions and Queue Groups](#subscriptions-and-queue-groups)
   - [Request and Reply](#request-and-reply)
+  - [JetStream and Key-Value Store](#jetstream-and-key-value-store)
   - [Graceful Drain and Close](#graceful-drain-and-close)
 - [Error Handling and Safety](#error-handling-and-safety)
 - [Benchmarks](#benchmarks)
@@ -76,8 +77,8 @@ _ = c.flush(timeout_ms: 5000)
 
 | Method | Description |
 | --- | --- |
-| `c.publish(subject, payload)` | Publishes `payload` to `subject` (wildcards `*` and `>` rejected). |
-| `c.publish_request(subject, reply, payload)` | Publishes `payload` with an explicit `reply` subject. |
+| `c.publish(subject, payload)` / `c.publish_bytes(subject, payload: Bytes)` | Publishes `String` or zero-copy `Bytes` payload to `subject` (wildcards `*` and `>` rejected). |
+| `c.publish_request(subject, reply, payload)` / `c.publish_request_bytes(...)` | Publishes with an explicit `reply` subject. |
 | `c.flush(timeout_ms = 5000)` | Flushes buffered outbound commands to the server (`0` uses libnats default timeout). |
 
 ### Subscriptions and Queue Groups
@@ -104,7 +105,7 @@ if msg = qsub.next_msg(timeout_ms: 5000) {
 | --- | --- |
 | `c.subscribe(subject)` | Subscribes to `subject` (supports `*` and `>` wildcards). |
 | `c.queue_subscribe(subject, queue)` | Joins a load-balanced queue group so only one subscriber receives each message. |
-| `sub.next_msg(timeout_ms = 5000)` | Returns the next `Message` (`subject`, `reply`, `data`) or `NatsError`. |
+| `sub.next_msg(timeout_ms = 5000)` | Returns the next `Message` (`subject`, `reply`, `data`, zero-copy `data_bytes()`) or `NatsError`. |
 | `sub.unsubscribe()` | Unsubscribes from the server while keeping the handle inspectable. |
 | `sub.is_closed()` / `sub.close()` | Inspects or destroys the subscription (also guarded by a GC finalizer). |
 
@@ -128,7 +129,40 @@ responder = spawn {
 }
 _ = ready.recv()
 reply = c.request("rpc.echo", "hello", timeout_ms: 2000) else e { panic(e.message()) }
+// Binary zero-copy variant: c.request_bytes("rpc.echo", payload_bytes, timeout_ms: 2000)
 ```
+
+### JetStream and Key-Value Store
+
+`c.jetstream(timeout_ms = 5000)` returns a thread-safe `const class JetStream` handle supporting durable streams, `publish` / `publish_bytes`, push and pull consumers (`subscribe`, `pull_subscribe`, `fetch`, `ack`, `ack_sync`, `nak`), and JetStream Key-Value buckets (`const class KvStore`):
+
+```avant
+js = c.jetstream() else e { panic(e.message()) }
+defer js.close()
+
+_ = js.add_stream("ORDERS", ["orders.>"], storage_memory: true)
+ack = js.publish_bytes("orders.new", payload_bytes) else e { panic(e.message()) }
+
+sub = js.pull_subscribe("orders.new", "worker-1") else e { panic(e.message()) }
+defer sub.close()
+for msg in sub.fetch(10, 2000) else e { panic(e.message()) } {
+  _ = msg.ack_sync()
+  msg.close()
+}
+
+kv = js.create_kv("SESSIONS") else e { panic(e.message()) }
+defer kv.close()
+_ = kv.put_bytes("tok-1", payload_bytes)
+```
+
+| Type / Method | Description |
+| --- | --- |
+| `js.add_stream(name, subjects, max_msgs = -1, max_bytes = -1, storage_memory = false)` | Creates a JetStream stream and returns `StreamInfo`. |
+| `js.stream_info(name)` / `js.purge_stream(name)` / `js.delete_stream(name)` | Inspects, purges, or deletes a stream. |
+| `js.publish(subject, payload)` / `js.publish_bytes(subject, payload)` | Publishes persistently and returns `PubAck` (`stream`, `sequence`, `duplicate`). |
+| `js.subscribe(subject, durable = "")` / `js.pull_subscribe(subject, durable)` | Creates a push (`next_msg`) or pull (`fetch`) `JsSubscription`. |
+| `msg.ack()` / `msg.ack_sync()` / `msg.nak()` / `msg.close()` | Acknowledges or requests redelivery on `JsMessage`. |
+| `js.create_kv(bucket, history = 1, max_bytes = -1)` / `js.kv(bucket)` / `js.delete_kv(bucket)` | Creates, opens, or deletes a `const class KvStore` bucket (`put`, `put_bytes`, `get`, `delete`). |
 
 ### Graceful Drain and Close
 
@@ -142,17 +176,17 @@ Call `c.drain(timeout_ms = 5000)` on server shutdown to finish flushing pending 
 
 ## Benchmarks
 
-Measured against local Docker `nats:2-alpine` with Avant v0.85.0 (`avant compile --release --cpu=native`) against a direct C client using the same system `libnats` (`cc -O3 -march=native`), median of 3 rounds (32-byte payload):
+Measured against local Docker `nats:2-alpine` with Avant v0.86.0 (`avant compile --release --cpu=native`) against a direct C client using the same system `libnats` (`cc -O3 -march=native`), median of 3 rounds (32-byte payload):
 
 | Workload | C (`libnats -O3`) | Avant (`--release`) | Avant / C |
 | --- | ---: | ---: | ---: |
-| Single-thread `publish` (msgs/s) | 2,407,082 | 2,531,645 | **1.05×** |
-| Pub/Sub throughput (msgs/s) | 737,363 | 806,451 | **1.09×** |
-| Request/Reply RTT (reqs/s) | 999 | 1,000 | **1.00×** |
-| 8-thread shared `publish` (msgs/s) | 1,036,277 | 892,857 | **0.86×** |
-| Peak RSS (`VmHWM`) | 7.9 MiB | 11.2 MiB | 1.4× |
+| Single-thread `publish` (msgs/s) | 2,434,833 | 2,500,000 | **1.03×** |
+| Pub/Sub throughput (msgs/s) | 808,588 | 819,672 | **1.01×** |
+| Request/Reply RTT (reqs/s) | 999 | 999 | **1.00×** |
+| 8-thread shared `publish` (msgs/s) | 989,499 | 968,523 | **0.98×** |
+| Peak RSS (`VmHWM`) | 8.0 MiB | 11.3 MiB | 1.4× |
 
-The remaining 8-thread shared publish delta reflects the per-call handle-table read lock and atomic refcount that guarantee memory-safe concurrent `close()` / `drain()` across tasks (which raw `nats.c` callers must synchronize manually).
+Lock-free atomic connection acquisition keeps multi-threaded `publish()` at ~0.98× of raw C while guaranteeing memory-safe concurrent `close()` and `drain()` across tasks (which raw `nats.c` callers must synchronize manually).
 
 Reproduce locally against any running `nats-server`:
 
@@ -162,15 +196,15 @@ NATS_URL=nats://127.0.0.1:4222 sh bench/run.sh
 
 ## Testing and CI
 
-- **Offline unit & protocol suite (125 assertions, 100% statement/branch/function/line coverage of `nats.av`):**
+- **Offline unit & protocol suite (140 assertions):**
   ```sh
   avant test --coverage
   ```
-- **Live NATS 2 integration suite:**
+- **Live NATS 2 + JetStream integration suite (20 assertions):**
   ```sh
   NATS_URL=nats://127.0.0.1:4222 avant run tests/live_nats.av
   ```
-- **CI:** `.github/workflows/ci.yml` runs `avant format --check`, `avant test --coverage`, and `tests/live_nats.av` against a `nats:2-alpine` service container on every push and pull request.
+- **CI:** `.github/workflows/ci.yml` runs `avant format --check`, `avant test --coverage`, and `tests/live_nats.av` against `nats:2-alpine -js` on every push and pull request.
 
 ## License
 
