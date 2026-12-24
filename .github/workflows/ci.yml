@@ -30,10 +30,42 @@ jobs:
             sleep 1
           done
 
-      - name: Install libnats
+      - name: Install build dependencies
         run: |
           sudo apt-get update
-          sudo apt-get install -y libnats-dev pkg-config
+          sudo apt-get install -y build-essential cmake pkg-config libssl-dev
+
+      - name: Cache nats.c 3.15.0
+        id: cache-natsc
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: /usr/local/nats-c
+          key: nats-c-3.15.0-${{ runner.os }}-${{ runner.arch }}
+
+      - name: Build nats.c 3.15.0 from upstream (if not cached)
+        if: steps.cache-natsc.outputs.cache-hit != 'true'
+        run: |
+          set -euo pipefail
+          curl -fsSL https://github.com/nats-io/nats.c/archive/refs/tags/v3.15.0.tar.gz -o /tmp/nats-c.tar.gz
+          echo "aed133ecf121b0ec454c9d28d34edab41898f56a67dacce09a1a645e84c0edfe  /tmp/nats-c.tar.gz" | sha256sum -c -
+          tar -xzf /tmp/nats-c.tar.gz -C /tmp
+          cmake -S /tmp/nats.c-3.15.0 -B /tmp/nats-c-build \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DCMAKE_INSTALL_PREFIX=/usr/local/nats-c \
+            -DNATS_BUILD_WITH_TLS=ON \
+            -DNATS_BUILD_TLS_FORCE_HOST_VERIFY=ON \
+            -DNATS_BUILD_EXAMPLES=OFF \
+            -DNATS_BUILD_STREAMING=OFF \
+            -DNATS_COMPILER_HARDENING=ON \
+            -DBUILD_TESTING=OFF
+          cmake --build /tmp/nats-c-build -j"$(nproc)"
+          sudo cmake --install /tmp/nats-c-build
+          rm -rf /tmp/nats-c.tar.gz /tmp/nats.c-3.15.0 /tmp/nats-c-build
+
+      - name: Configure PKG_CONFIG_PATH and LD_LIBRARY_PATH
+        run: |
+          echo "PKG_CONFIG_PATH=/usr/local/nats-c/lib/pkgconfig:/usr/local/nats-c/lib/x86_64-linux-gnu/pkgconfig:${PKG_CONFIG_PATH:-}" >> "$GITHUB_ENV"
+          echo "LD_LIBRARY_PATH=/usr/local/nats-c/lib:/usr/local/nats-c/lib/x86_64-linux-gnu:${LD_LIBRARY_PATH:-}" >> "$GITHUB_ENV"
 
       - name: Install Avant
         run: |
