@@ -1,5 +1,6 @@
 // Live integration test against a real nats-server.
 // Run with: NATS_URL=nats://127.0.0.1:24222 avant run tests/live_nats.av
+import std.gc
 import std.process
 import std.sync
 import std.testing
@@ -311,17 +312,35 @@ fn main {
       else { t.check(false, "closed kv delete") }
     }
 
-    // JsSub edge cases: is_closed, invalid args, timeout, unsubscribe
+    // JsSub edge cases: is_closed, invalid args, timeout, unsubscribe, double-unsubscribe, GC finalizers
     _ = js.add_stream("AVANT_SUB_EDGE", ["avant.edge.*"])
     if esub = js.subscribe("avant.edge.a") {
       t.check(!esub.is_closed(), "JsSub open before close")
       if _ = esub.next_msg(-1) { t.check(false, "neg timeout") } else _ { t.check(true, "JsSub.next_msg rejects negative timeout") }
+      if _ = esub.next_msg(0) { t.check(false, "zero timeout") } else e { t.check(e.is_timeout(), "JsSub.next_msg(0) times out with is_timeout()") }
       if _ = esub.next_msg(30) { t.check(false, "empty timeout") } else _ { t.check(true, "JsSub.next_msg times out on empty stream") }
       if _ = esub.fetch(0, 50) { t.check(false, "bad batch") } else _ { t.check(true, "JsSub.fetch rejects batch <= 0") }
       if _ = esub.fetch(1, 30) { t.check(false, "fetch on push") } else _ { t.check(true, "JsSub.fetch errors on push sub") }
+      // Publish one message to test JsMessage.close() + ack/ack_sync/nak error on closed msg
+      _ = js.publish("avant.edge.a", "edge-msg")
+      if em = esub.next_msg(2000) {
+        em.close()
+        switch em.ack() { case nats.NatsError { t.check(true, "closed JsMessage.ack errors") } else { t.check(false, "closed ack") } }
+        switch em.ack_sync() { case nats.NatsError { t.check(true, "closed JsMessage.ack_sync errors") } else { t.check(false, "closed ack_sync") } }
+        switch em.nak() { case nats.NatsError { t.check(true, "closed JsMessage.nak errors") } else { t.check(false, "closed nak") } }
+      }
+      // Exercise unclosed JsMessage GC finalizer safety net
+      _ = js.publish("avant.edge.a", "gc-msg")
+      if _ = esub.next_msg(2000) {
+        t.check(true, "received JsMessage to be GC-finalized")
+      }
       switch esub.unsubscribe() {
         case e: nats.NatsError { t.check(false, "unsubscribe: ${e.message()}") }
         else { t.check(true, "JsSub.unsubscribe ok") }
+      }
+      switch esub.unsubscribe() {
+        case nats.NatsError { t.check(true, "second JsSub.unsubscribe errors") }
+        else { t.check(false, "second unsub should fail") }
       }
       esub.close()
       t.check(esub.is_closed(), "JsSub closed after close")
@@ -332,6 +351,30 @@ fn main {
     } else e {
       t.check(false, "edge subscribe failed: ${e.message()}")
     }
+    // Create KV bucket with exact boundaries history: 1 and history: 64
+    if kv_h1 = js.create_kv("AVANT_KV_H1", history: 1) {
+      t.check(true, "create_kv with history: 1 succeeds")
+      _ = kv_h1
+    } else e {
+      t.check(false, "create_kv history=1 failed: ${e.message()}")
+    }
+    if kv_h64 = js.create_kv("AVANT_KV_H64", history: 64) {
+      kv_h64.close()
+      t.check(true, "create_kv with history: 64 succeeds")
+    } else e {
+      t.check(false, "create_kv history=64 failed: ${e.message()}")
+    }
+    // Exercise unclosed JsSub, KvStore, and JetStream GC finalizer safety nets
+    if _ = js.subscribe("avant.edge.gc") {
+      t.check(true, "created unclosed JsSub for GC finalizer")
+    }
+    if _ = c.jetstream(timeout_ms: 2000) {
+      t.check(true, "created unclosed JetStream for GC finalizer")
+    }
+    gc.collect()
+    gc.collect()
+    _ = js.delete_kv("AVANT_KV_H1")
+    _ = js.delete_kv("AVANT_KV_H64")
     _ = js.delete_stream("AVANT_SUB_EDGE")
 
     js.delete_kv("AVANT_TEST_KV") else e {
