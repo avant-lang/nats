@@ -46,36 +46,68 @@ jobs:
         run: avant format --check nats.av tests/ bench/
 
       - name: Unit tests with coverage
-        run: avant test --coverage --junit junit.xml
+        run: |
+          avant test --coverage --junit junit-unit.xml tests/test_nats.av
+          cp coverage/lcov.info coverage/unit.lcov
 
-      - name: Live NATS 2 + JetStream integration tests
+      - name: Live NATS 2 + JetStream integration tests with coverage
         env:
           NATS_URL: nats://127.0.0.1:4222
-        run: avant run tests/live_nats.av
+        run: |
+          avant test --coverage --junit junit-live.xml tests/live_nats.av
+          cp coverage/lcov.info coverage/live.lcov
+
+      - name: Mutation testing on nats.av
+        env:
+          NATS_URL: nats://127.0.0.1:4222
+        run: avant test --mutate --jobs 4 --mutate-filter /nats.av --mutate-min 90 tests/test_nats.av tests/live_nats.av
 
       - name: Stop NATS container
         if: always()
         run: docker rm -f nats-ci || true
 
-      - name: Upload coverage to Codecov (soft)
-        if: always() && hashFiles('coverage/lcov.info') != ''
+      - name: Upload unit coverage to Codecov (soft)
+        if: always() && hashFiles('coverage/unit.lcov') != ''
         continue-on-error: true
         uses: codecov/codecov-action@303a32d7a59b442fa8d48b6a1cc6825c09c847a5 # v7.1.1
         with:
           token: ${{ secrets.CODECOV_TOKEN }}
-          files: coverage/lcov.info
+          files: coverage/unit.lcov
           flags: unit
           fail_ci_if_error: false
           disable_search: true
 
-      - name: Upload test analytics to Codecov (soft)
-        if: always() && hashFiles('junit.xml') != ''
+      - name: Upload live coverage to Codecov (soft)
+        if: always() && hashFiles('coverage/live.lcov') != ''
         continue-on-error: true
         uses: codecov/codecov-action@303a32d7a59b442fa8d48b6a1cc6825c09c847a5 # v7.1.1
         with:
           token: ${{ secrets.CODECOV_TOKEN }}
-          files: junit.xml
+          files: coverage/live.lcov
+          flags: live
+          fail_ci_if_error: false
+          disable_search: true
+
+      - name: Upload unit test analytics to Codecov (soft)
+        if: always() && hashFiles('junit-unit.xml') != ''
+        continue-on-error: true
+        uses: codecov/codecov-action@303a32d7a59b442fa8d48b6a1cc6825c09c847a5 # v7.1.1
+        with:
+          token: ${{ secrets.CODECOV_TOKEN }}
+          files: junit-unit.xml
           flags: unit
+          report_type: test_results
+          fail_ci_if_error: false
+          disable_search: true
+
+      - name: Upload live test analytics to Codecov (soft)
+        if: always() && hashFiles('junit-live.xml') != ''
+        continue-on-error: true
+        uses: codecov/codecov-action@303a32d7a59b442fa8d48b6a1cc6825c09c847a5 # v7.1.1
+        with:
+          token: ${{ secrets.CODECOV_TOKEN }}
+          files: junit-live.xml
+          flags: live
           report_type: test_results
           fail_ci_if_error: false
           disable_search: true

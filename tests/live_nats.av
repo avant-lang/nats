@@ -42,6 +42,8 @@ fn main {
     } else e {
       t.check(false, e.message())
     }
+    sub_star.close()
+    sub_gt.close()
 
     // True queue group single-delivery across 2 subscribers on real nats-server
     q1 = c.queue_subscribe("avant.q.work", "workers") else e {
@@ -77,6 +79,8 @@ fn main {
       }
     }
     t.check(got == 20, "live queue group delivered exactly 20 messages total across 2 workers")
+    q1.close()
+    q2.close()
 
     // Request/reply with responder running in another spawn task sharing the same const Client
     ready = sync.Channel(Bool).new(1)
@@ -286,12 +290,50 @@ fn main {
       t.check(true, "kv.get returns nil after delete")
     }
 
-    // Reopen existing bucket via js.kv(...)
+    // Reopen existing bucket via js.kv(...) + NUL key & closed KV error paths
     kv2 = js.kv("AVANT_TEST_KV") else e {
       t.check(false, "js.kv reopen failed: ${e.message()}")
       return nil
     }
+    if _ = kv2.put("a\u{0}b", "v") { t.check(false, "kv put NUL") } else _ { t.check(true, "kv.put rejects NUL key") }
+    if _ = kv2.put_bytes("a\u{0}b", "v".bytes) { t.check(false, "kv put_bytes NUL") } else _ { t.check(true, "kv.put_bytes rejects NUL key") }
+    if _ = kv2.get("a\u{0}b") { t.check(false, "kv get NUL") } else _ { t.check(true, "kv.get rejects NUL key") }
+    switch kv2.delete("a\u{0}b") {
+      case nats.NatsError { t.check(true, "kv.delete rejects NUL key") }
+      else { t.check(false, "kv delete NUL") }
+    }
     kv2.close()
+    if _ = kv2.put("k", "v") { t.check(false, "closed kv put") } else _ { t.check(true, "closed kv.put fails") }
+    if _ = kv2.put_bytes("k", "v".bytes) { t.check(false, "closed kv put_bytes") } else _ { t.check(true, "closed kv.put_bytes fails") }
+    if _ = kv2.get("k") { t.check(false, "closed kv get") } else _ { t.check(true, "closed kv.get fails") }
+    switch kv2.delete("k") {
+      case nats.NatsError { t.check(true, "closed kv.delete fails") }
+      else { t.check(false, "closed kv delete") }
+    }
+
+    // JsSub edge cases: is_closed, invalid args, timeout, unsubscribe
+    _ = js.add_stream("AVANT_SUB_EDGE", ["avant.edge.*"])
+    if esub = js.subscribe("avant.edge.a") {
+      t.check(!esub.is_closed(), "JsSub open before close")
+      if _ = esub.next_msg(-1) { t.check(false, "neg timeout") } else _ { t.check(true, "JsSub.next_msg rejects negative timeout") }
+      if _ = esub.next_msg(30) { t.check(false, "empty timeout") } else _ { t.check(true, "JsSub.next_msg times out on empty stream") }
+      if _ = esub.fetch(0, 50) { t.check(false, "bad batch") } else _ { t.check(true, "JsSub.fetch rejects batch <= 0") }
+      if _ = esub.fetch(1, 30) { t.check(false, "fetch on push") } else _ { t.check(true, "JsSub.fetch errors on push sub") }
+      switch esub.unsubscribe() {
+        case e: nats.NatsError { t.check(false, "unsubscribe: ${e.message()}") }
+        else { t.check(true, "JsSub.unsubscribe ok") }
+      }
+      esub.close()
+      t.check(esub.is_closed(), "JsSub closed after close")
+      switch esub.unsubscribe() {
+        case nats.NatsError { t.check(true, "closed JsSub.unsubscribe errors") }
+        else { t.check(false, "closed unsub") }
+      }
+    } else e {
+      t.check(false, "edge subscribe failed: ${e.message()}")
+    }
+    _ = js.delete_stream("AVANT_SUB_EDGE")
+
     js.delete_kv("AVANT_TEST_KV") else e {
       t.check(false, "delete_kv failed: ${e.message()}")
       return nil
